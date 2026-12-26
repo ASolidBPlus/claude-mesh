@@ -5,9 +5,9 @@ import { readFileSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { SignJWT, exportJWK, generateKeyPair, type JWK } from 'jose';
 
-export interface TestKey { kid: string; alg: 'RS256' | 'ES256'; privateKey: CryptoKey; jwk: JWK }
+export interface TestKey { kid: string; alg: 'RS256' | 'ES256' | 'EdDSA'; privateKey: CryptoKey; jwk: JWK }
 
-export async function makeKey(kid: string, alg: 'RS256' | 'ES256' = 'ES256'): Promise<TestKey> {
+export async function makeKey(kid: string, alg: 'RS256' | 'ES256' | 'EdDSA' = 'ES256'): Promise<TestKey> {
   const { privateKey, publicKey } = await generateKeyPair(alg, { extractable: true });
   const jwk = { ...(await exportJWK(publicKey)), kid, alg, use: 'sig' };
   return { kid, alg, privateKey: privateKey as CryptoKey, jwk };

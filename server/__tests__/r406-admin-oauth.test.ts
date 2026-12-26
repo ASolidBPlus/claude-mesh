@@ -18,7 +18,7 @@ import { Database } from 'bun:sqlite';
 import { WebSocket } from 'ws';
 import * as net from 'net';
 import { join } from 'path';
-import { openDb, registerAgent, getAgentById, setOidcSub, oidcSubState, grantObserver } from '../db.ts';
+import { openDb, registerAgent, getAgentById, setOidcSub, stampOidcIssuer, oidcSubState, grantObserver } from '../db.ts';
 import { hashToken } from '../auth.ts';
 import { startWsServer, WsServerHandle } from '../ws-server.ts';
 import { startHttpAdmin, HttpAdminHandle } from '../http-admin.ts';
@@ -125,7 +125,7 @@ describe('R-406 admin verifier', () => {
     // And the other way: an admin token is not an agent login.
     expect(await v.verify(await adminTok('mesh:acl', { preferred_username: 'fred' }))).toMatchObject({ ok: false, reason: 'WRONG_AUDIENCE' });
     const off = await readyVerifier(cfg(issuer.url, { adminAudience: null }));
-    expect(off.adminAudience).toBeNull();
+    expect(off.takesAdmin).toBe(false);
     expect(await off.verifyAdmin(await adminTok('mesh:acl'))).toMatchObject({ ok: false, reason: 'ADMIN_OFF' });
   });
 
@@ -152,6 +152,7 @@ describe('R-406 admin API on the wire', () => {
 
   async function up(opts: { adminStatic?: boolean; metricsStatic?: boolean; metricsToken?: string | null; adminAudience?: string | null } = {}): Promise<void> {
     issuer = startIssuer(nextPort(), ca, [key]);
+    stampOidcIssuer(db, issuer.url); // as server.ts does at boot
     const v = await readyVerifier(cfg(issuer.url, opts.adminAudience === undefined ? {} : { adminAudience: opts.adminAudience }));
     const tokenAuth = { oidc: v, staticTokens: true };
     wsPort = nextPort();
@@ -389,14 +390,14 @@ describe('R-406 admin API on the wire', () => {
     expect(getAgentById(db, 'fred')?.oidc_sub).toBeNull();
     expect((await login({ agent_id: 'fred', token: await agentTok() })).reply).toMatchObject({ type: 'error', code: 'AUTH_FAILED' });
     // A PATCH that doesn't name oidc_sub leaves the binding alone.
-    setOidcSub(db, 'fred', 'u-fred');
+    setOidcSub(db, 'fred', issuer!.url, 'u-fred');
     expect(await call('PATCH', '/agents/fred', write, { namespace: 'n' })).toBe(200);
     expect(getAgentById(db, 'fred')?.oidc_sub).toBe('u-fred');
   });
 
   it('GUARD: a different sub for a bound name is refused on login (WS and HTTP), with the uniform AUTH_FAILED', async () => {
     await up();
-    setOidcSub(db, 'fred', 'u-fred');
+    setOidcSub(db, 'fred', issuer!.url, 'u-fred');
     const imposter = await agentTok({ sub: 'u-someone-else' });
     const r = await login({ agent_id: 'fred', token: imposter });
     expect(r.reply).toMatchObject({ type: 'error', code: 'AUTH_FAILED' });
@@ -408,7 +409,7 @@ describe('R-406 admin API on the wire', () => {
 
   it('GUARD: re-auth with a different sub, or after an admin unbinds, is refused, and the session is unchanged', async () => {
     await up();
-    setOidcSub(db, 'fred', 'u-fred');
+    setOidcSub(db, 'fred', issuer!.url, 'u-fred');
     const s = await login({ agent_id: 'fred', token: await agentTok({}, { expIn: 120 }) });
     expect(s.reply).toMatchObject({ type: 'auth_ok' });
     s.sock.send(JSON.stringify({ type: 'auth', msg_id: 'other', agent_id: 'fred', token: await agentTok({ sub: 'u-someone-else' }, { expIn: 600 }) }));
@@ -417,7 +418,7 @@ describe('R-406 admin API on the wire', () => {
     expect(s.frames.find(f => f.ref === 'other')).toMatchObject({ type: 'error', code: 'REAUTH_REFUSED' });
     expect(s.frames.find(f => f.ref === 'same')).toMatchObject({ type: 'ack', ok: true });
     expect(lines.some(l => l.includes('"refused":"sub_mismatch"'))).toBe(true);
-    setOidcSub(db, 'fred', null);
+    setOidcSub(db, 'fred', issuer!.url, null);
     s.sock.send(JSON.stringify({ type: 'auth', msg_id: 'unbound', agent_id: 'fred', token: await agentTok({}, { expIn: 900 }) }));
     for (let i = 0; i < 50 && s.frames.length < 3; i++) await delay(20);
     expect(s.frames.find(f => f.ref === 'unbound')).toMatchObject({ type: 'error', code: 'REAUTH_REFUSED' });
@@ -429,14 +430,14 @@ describe('R-406 admin API on the wire', () => {
     await up();
     expect((await login({ agent_id: 'bob', token: 'bob-tok' })).reply).toMatchObject({ type: 'auth_ok' });
     expect(getAgentById(db, 'bob')?.oidc_sub).toBeNull();
-    setOidcSub(db, 'fred', 'u-fred');
+    setOidcSub(db, 'fred', issuer!.url, 'u-fred');
     expect((await login({ agent_id: 'fred', token: 'fred-tok' })).reply).toMatchObject({ type: 'auth_ok' });
     expect(getAgentById(db, 'fred')?.oidc_sub).toBe('u-fred');
   });
 
   it('deleting an agent frees its name: the next OIDC login creates and binds it afresh', async () => {
     await up();
-    setOidcSub(db, 'fred', 'u-fred');
+    setOidcSub(db, 'fred', issuer!.url, 'u-fred');
     expect(await call('DELETE', '/agents/fred', 'adm')).toBe(200);
     expect((await login({ agent_id: 'fred', token: await agentTok({ sub: 'u-new-fred' }) })).reply).toMatchObject({ type: 'auth_ok' });
     expect(getAgentById(db, 'fred')?.oidc_sub).toBe('u-new-fred');
@@ -462,12 +463,12 @@ describe('R-406 oidc_sub migration', () => {
   it('oidcSubState reads the binding; setOidcSub is the only writer and changes nothing for a missing row', () => {
     const db = openDb(':memory:');
     registerAgent(db, { id: 'fred', token_hash: 'x', hostname: 'h' });
-    expect(oidcSubState(db, 'fred', 'a')).toBe('unbound');
-    expect(setOidcSub(db, 'fred', 'a')).toBe(true);
-    expect(oidcSubState(db, 'fred', 'a')).toBe('bound');
-    expect(oidcSubState(db, 'fred', 'b')).toBe('mismatch');
-    expect(oidcSubState(db, 'nobody', 'a')).toBe('missing');
-    expect(setOidcSub(db, 'nobody', 'a')).toBe(false);
+    expect(oidcSubState(db, 'fred', 'https://id.example', 'a')).toBe('unbound');
+    expect(setOidcSub(db, 'fred', 'https://id.example', 'a')).toBe(true);
+    expect(oidcSubState(db, 'fred', 'https://id.example', 'a')).toBe('bound');
+    expect(oidcSubState(db, 'fred', 'https://id.example', 'b')).toBe('mismatch');
+    expect(oidcSubState(db, 'nobody', 'https://id.example', 'a')).toBe('missing');
+    expect(setOidcSub(db, 'nobody', 'https://id.example', 'a')).toBe(false);
     db.close();
   });
 });

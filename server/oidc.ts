@@ -26,6 +26,10 @@
  * MESH_OIDC_ADMIN_AUDIENCE (`verifyAdmin`): same keys, same checks, its
  * caller named by `sub`, and what it may do by its `scope` claim.
  *
+ * R-723: more issuers beside that one, the PRIMARY, by MESH_OIDC_EXTRA_ISSUERS.
+ * Each has a verifier of its own (keys, cache, retry, stale limit), and a
+ * token's unverified `iss` only picks which one checks it, `iss` included.
+ *
  * jose does the JOSE work (signature, algorithms, claims); this module decides
  * which issuer, which keys and which identity, and turns every refusal into a
  * stable reason code for the log. Nothing here logs a token.
@@ -34,7 +38,10 @@ import { readFileSync } from 'fs';
 import { createLocalJWKSet, decodeJwt, errors, jwtVerify, type JSONWebKeySet, type JWTPayload } from 'jose';
 import { LOCAL_ID_RE } from './db.ts';
 
+/** What a token may be signed with, unless its issuer's entry names others (R-723). */
 export const OIDC_ALGORITHMS = ['RS256', 'ES256'] as const;
+const ALLOWED_ALGORITHMS = ['RS256', 'ES256', 'EdDSA'] as const;
+export type OidcAlgorithm = (typeof ALLOWED_ALGORITHMS)[number];
 export const OIDC_CLOCK_SKEW_S = 30;
 /** An unknown `kid` refetches the JWKS at most this often. */
 export const JWKS_REFETCH_MIN_MS = 60_000;
@@ -67,8 +74,21 @@ export interface OidcConfig {
   adminAudience?: string | null;
 }
 
+/** R-723: an issuer beside the primary (MESH_OIDC_EXTRA_ISSUERS). */
+export interface ExtraIssuer extends OidcConfig {
+  algorithms: readonly OidcAlgorithm[];
+  /**
+   * May a first login create an agent that isn't on the mesh yet? The primary
+   * always may (R-406); an extra issuer has to say, so none may by omission.
+   */
+  autoCreate: boolean;
+}
+
 export interface TokenAuthConfig {
+  /** The primary issuer (MESH_OIDC_ISSUER). */
   oidc: OidcConfig | null;
+  /** MESH_OIDC_EXTRA_ISSUERS; absent when there are none. */
+  extraIssuers?: ExtraIssuer[];
   /** MESH_STATIC_TOKENS: per-agent tokens accepted (the default) or not. */
   staticTokens: boolean;
   /** MESH_ADMIN_STATIC_TOKEN: MESH_ADMIN_TOKEN (and _PREV) accepted (the default) or not. */
@@ -81,7 +101,8 @@ export type ConfigParse = { ok: true; config: TokenAuthConfig } | { ok: false; e
 
 /**
  * The only settings: MESH_OIDC_ISSUER, MESH_OIDC_AUDIENCE, MESH_OIDC_CA_FILE,
- * MESH_OIDC_ID_CLAIM, MESH_OIDC_JWKS_FILE, MESH_OIDC_ADMIN_AUDIENCE, and the
+ * MESH_OIDC_ID_CLAIM, MESH_OIDC_JWKS_FILE, MESH_OIDC_ADMIN_AUDIENCE,
+ * MESH_OIDC_KEYS_URL, MESH_OIDC_EXTRA_ISSUERS (parseExtraIssuers), and the
  * switches MESH_STATIC_TOKENS, MESH_ADMIN_STATIC_TOKEN and
  * MESH_METRICS_STATIC_TOKEN. All unset is exactly today. Half a configuration,
  * a file that can't be read, or a switch that would leave nobody able to get
@@ -106,9 +127,14 @@ export function parseTokenAuthConfig(env: Record<string, string | undefined>): C
   const staticTokens = switches.MESH_STATIC_TOKENS!;
   const adminStaticToken = switches.MESH_ADMIN_STATIC_TOKEN!;
   const metricsStaticToken = switches.MESH_METRICS_STATIC_TOKEN!;
+  const extra = parseExtraIssuers(v('MESH_OIDC_EXTRA_ISSUERS'));
+  if (!extra.ok) return { ok: false, error: `MESH_OIDC_EXTRA_ISSUERS: ${extra.error}` };
+  if (extra.issuers.length > 0 && issuer === null) return { ok: false, error: 'MESH_OIDC_EXTRA_ISSUERS is set but MESH_OIDC_ISSUER is not: extra issuers are beside a primary one' };
+  if (extra.issuers.some((e) => e.issuer === issuer)) return { ok: false, error: `MESH_OIDC_EXTRA_ISSUERS: ${issuer} is already MESH_OIDC_ISSUER` };
   // An off switch with nothing in its place locks everyone out of that door.
-  if (adminAudience === null && !adminStaticToken) return { ok: false, error: 'MESH_ADMIN_STATIC_TOKEN=off with no MESH_OIDC_ADMIN_AUDIENCE: nobody could use the admin API' };
-  if (adminAudience === null && !metricsStaticToken) return { ok: false, error: 'MESH_METRICS_STATIC_TOKEN=off with no MESH_OIDC_ADMIN_AUDIENCE: nobody could scrape /metrics' };
+  const noAdminTokens = adminAudience === null && extra.issuers.every((e) => e.adminAudience === null);
+  if (noAdminTokens && !adminStaticToken) return { ok: false, error: 'MESH_ADMIN_STATIC_TOKEN=off with no MESH_OIDC_ADMIN_AUDIENCE: nobody could use the admin API' };
+  if (noAdminTokens && !metricsStaticToken) return { ok: false, error: 'MESH_METRICS_STATIC_TOKEN=off with no MESH_OIDC_ADMIN_AUDIENCE: nobody could scrape /metrics' };
 
   if (issuer === null && audience === null && caFile === null && jwksFile === null && idClaimRaw === null && adminAudience === null && keysUrl === null) {
     if (!staticTokens) return { ok: false, error: 'MESH_STATIC_TOKENS=off with no MESH_OIDC_ISSUER: no agent could log in' };
@@ -147,9 +173,80 @@ export function parseTokenAuthConfig(env: Record<string, string | undefined>): C
     ok: true,
     config: {
       oidc: { issuer, audience, idClaim: idClaimRaw ?? 'preferred_username', caFile: jwksFile === null ? caFile : null, jwksFile, keysUrl, adminAudience },
+      ...(extra.issuers.length === 0 ? {} : { extraIssuers: extra.issuers }),
       staticTokens, adminStaticToken, metricsStaticToken,
     },
   };
+}
+
+const EXTRA_ISSUER_FIELDS = new Set(['issuer', 'audience', 'admin_audience', 'keys_url', 'id_claim', 'ca_file', 'public_ca', 'algorithms', 'auto_create']);
+
+/** An https URL, or null. */
+const httpsUrl = (raw: unknown): string | null => {
+  if (typeof raw !== 'string') return null;
+  try { return new URL(raw).protocol === 'https:' ? raw : null; } catch { return null; }
+};
+
+/**
+ * MESH_OIDC_EXTRA_ISSUERS (R-723): inline JSON (starts with `[`) or a path to a
+ * JSON file, as MESH_METRICS_CLASSES. A list of issuers beside the primary.
+ * Every refusal names the entry by its 1-based position. What an entry leaves
+ * out is the narrow choice: no admin API, no EdDSA, no agent created by a
+ * login. How its certificate is checked has no default, so an unpinned one is
+ * always written down.
+ */
+export function parseExtraIssuers(raw: string | null): { ok: true; issuers: ExtraIssuer[] } | { ok: false; error: string } {
+  if (raw === null) return { ok: true, issuers: [] };
+  let text = raw;
+  if (!raw.trimStart().startsWith('[')) {
+    try { text = readFileSync(raw, 'utf8'); } catch (err) {
+      return { ok: false, error: `not inline JSON (no leading "[") and the file ${JSON.stringify(raw)} can't be read: ${(err as Error).message}` };
+    }
+  }
+  let doc: unknown;
+  try { doc = JSON.parse(text); } catch (err) { return { ok: false, error: `not valid JSON: ${(err as Error).message}` }; }
+  if (!Array.isArray(doc)) return { ok: false, error: 'must be a JSON array of issuers' };
+
+  const issuers: ExtraIssuer[] = [];
+  for (let i = 0; i < doc.length; i++) {
+    const e = doc[i] as Record<string, unknown>;
+    const refuse = (reason: string) => ({ ok: false as const, error: `issuer ${i + 1}: ${reason}` });
+    if (e === null || typeof e !== 'object' || Array.isArray(e)) return refuse('must be an object');
+    const unknown = Object.keys(e).find((k) => !EXTRA_ISSUER_FIELDS.has(k));
+    if (unknown !== undefined) return refuse(`unknown field ${JSON.stringify(unknown)}; allowed: ${[...EXTRA_ISSUER_FIELDS].join(', ')}`);
+
+    const issuer = httpsUrl(e.issuer);
+    if (issuer === null) return refuse('"issuer" must be an https URL');
+    if (issuers.some((x) => x.issuer === issuer)) return refuse(`${issuer} is listed twice`);
+    if (typeof e.audience !== 'string' || e.audience === '') return refuse('"audience" must be a non-empty string');
+    if (e.admin_audience !== undefined && (typeof e.admin_audience !== 'string' || e.admin_audience === '')) return refuse('"admin_audience" must be a non-empty string');
+    // Distinct, so an agent's login token can never be an admin credential.
+    if (e.admin_audience === e.audience) return refuse('"admin_audience" must differ from "audience"');
+    if (e.keys_url !== undefined && httpsUrl(e.keys_url) === null) return refuse('"keys_url" must be an https URL');
+    if (e.id_claim !== undefined && e.id_claim !== 'preferred_username' && e.id_claim !== 'sub') return refuse('"id_claim" must be "preferred_username" or "sub"');
+    if (e.public_ca !== undefined && e.public_ca !== true) return refuse('"public_ca" can only be true; leave it out to pin "ca_file"');
+    if ((e.ca_file === undefined) === (e.public_ca === undefined)) return refuse('give exactly one of "ca_file" (a pinned CA) or "public_ca": true (any publicly trusted certificate)');
+    if (e.ca_file !== undefined) {
+      if (typeof e.ca_file !== 'string' || e.ca_file === '') return refuse('"ca_file" must be a path');
+      try { readFileSync(e.ca_file); } catch (err) { return refuse(`"ca_file" can't be read: ${(err as Error).message}`); }
+    }
+    if (e.algorithms !== undefined && (!Array.isArray(e.algorithms) || e.algorithms.length === 0 || !e.algorithms.every((a) => ALLOWED_ALGORITHMS.includes(a as OidcAlgorithm)))) {
+      return refuse(`"algorithms" must be a non-empty list of ${ALLOWED_ALGORITHMS.join(', ')}`);
+    }
+    if (e.auto_create !== undefined && typeof e.auto_create !== 'boolean') return refuse('"auto_create" must be true or false');
+    issuers.push({
+      issuer,
+      audience: e.audience,
+      idClaim: (e.id_claim as OidcConfig['idClaim'] | undefined) ?? 'preferred_username',
+      caFile: (e.ca_file as string | undefined) ?? null,
+      jwksFile: null,
+      keysUrl: (e.keys_url as string | undefined) ?? null,
+      adminAudience: (e.admin_audience as string | undefined) ?? null,
+      algorithms: (e.algorithms as OidcAlgorithm[] | undefined) ?? OIDC_ALGORITHMS,
+      autoCreate: e.auto_create === true,
+    });
+  }
+  return { ok: true, issuers };
 }
 
 function parseJwks(text: string): JSONWebKeySet | null {
@@ -165,12 +262,22 @@ function parseJwks(text: string): JSONWebKeySet | null {
 export type OidcRefusal =
   | 'OIDC_NOT_READY' | 'MALFORMED' | 'WRONG_TYP' | 'BAD_ALG' | 'NO_KID' | 'UNKNOWN_KID' | 'BAD_SIGNATURE'
   | 'WRONG_ISSUER' | 'WRONG_AUDIENCE' | 'EXPIRED' | 'NOT_YET_VALID' | 'NO_IDENTITY' | 'BAD_IDENTITY' | 'NO_SUB'
-  | 'ADMIN_OFF' | 'ACTOR_TOKEN' | 'CLIENT_MISMATCH';
+  | 'ADMIN_OFF' | 'ACTOR_TOKEN' | 'CLIENT_MISMATCH' | 'UNKNOWN_ISSUER';
 
-export type OidcResult = { ok: true; identity: string; sub: string; exp: number } | { ok: false; reason: OidcRefusal; claimed: string | null };
+/**
+ * A refusal: why, and what the token claimed. `issuer` is the configured issuer
+ * whose verifier refused it, null when the token named none of them.
+ */
+type Refused = { ok: false; reason: OidcRefusal; claimed: string | null; issuer: string | null };
+
+/**
+ * `issuer` is whose word this is: `sub` means something only beside it (R-723).
+ * `autoCreate` is whether that issuer may bring in a name the mesh doesn't have.
+ */
+export type OidcResult = { ok: true; identity: string; sub: string; exp: number; issuer: string; autoCreate: boolean } | Refused;
 
 /** An admin token: who (`sub`) and what it may do (`scope`, RFC 9068 §2.2.3). */
-export type OidcAdminResult = { ok: true; sub: string; scopes: ReadonlySet<string>; exp: number } | { ok: false; reason: OidcRefusal; claimed: string | null };
+export type OidcAdminResult = { ok: true; sub: string; scopes: ReadonlySet<string>; exp: number; issuer: string } | Refused;
 
 /** Longest `sub` kept, for a log line or a binding. */
 const SUB_MAX = 256;
@@ -190,10 +297,11 @@ export function scopesOf(payload: JWTPayload): ReadonlySet<string> {
 export const looksLikeJwt = (t: string) => /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/.test(t);
 
 export interface OidcVerifier {
-  readonly issuer: string;
-  /** MESH_OIDC_ADMIN_AUDIENCE, or null: admin access tokens are not accepted. */
-  readonly adminAudience: string | null;
-  /** True once a JWKS has loaded; until then every token is OIDC_NOT_READY. */
+  /** Every issuer whose tokens this takes, the primary first. */
+  readonly issuers: readonly [string, ...string[]];
+  /** Whether any of them has an admin audience: if none has, no admin access token is accepted. */
+  readonly takesAdmin: boolean;
+  /** True once a JWKS has loaded (every issuer's, for more than one); until then that issuer's tokens are OIDC_NOT_READY. */
   ready(): boolean;
   verify(token: string): Promise<OidcResult>;
   /** The same checks against MESH_OIDC_ADMIN_AUDIENCE; ADMIN_OFF when it is unset. */
@@ -201,19 +309,52 @@ export interface OidcVerifier {
   stop(): void;
 }
 
+/** What an issuer's tokens may be signed with, and whether they may bring in new agents: fixed for the primary, an extra's own. */
+export const issuerRules = (config: OidcConfig | ExtraIssuer): Pick<ExtraIssuer, 'algorithms' | 'autoCreate'> =>
+  'autoCreate' in config ? config : { algorithms: OIDC_ALGORITHMS, autoCreate: true };
+
 /**
- * The verifier. With discovery, the first load runs in the background and
+ * R-723: one verifier over several issuers, the primary first. With one issuer
+ * it is that issuer's verifier itself, so nothing changes for it.
+ */
+export function createOidcVerifiers(first: OidcConfig, extra: readonly ExtraIssuer[], deps: Parameters<typeof createOidcVerifier>[1] = {}): OidcVerifier {
+  const primary = createOidcVerifier(first, deps);
+  if (extra.length === 0) return primary;
+  const all = [primary, ...extra.map((c) => createOidcVerifier(c, deps))];
+  const byIssuer = new Map(all.map((v) => [v.issuers[0], v]));
+  /** The claims before any check: enough to pick a verifier and to name a refusal in the log, never to trust. */
+  const unverified = (token: string): JWTPayload => { try { return decodeJwt(token); } catch { return {}; } };
+  const pick = (token: string, claim: 'preferred_username' | 'sub'): OidcVerifier | Refused => {
+    const claims = unverified(token);
+    const v = typeof claims.iss === 'string' ? byIssuer.get(claims.iss) : undefined;
+    const claimed = claims[claim];
+    return v ?? { ok: false, reason: 'UNKNOWN_ISSUER', claimed: typeof claimed === 'string' ? claimed.slice(0, 128) : null, issuer: null };
+  };
+  return {
+    issuers: [first.issuer, ...extra.map((c) => c.issuer)],
+    takesAdmin: all.some((v) => v.takesAdmin),
+    ready: () => all.every((v) => v.ready()),
+    verify: async (token) => { const v = pick(token, 'preferred_username'); return 'verify' in v ? v.verify(token) : v; },
+    verifyAdmin: async (token) => { const v = pick(token, 'sub'); return 'verify' in v ? v.verifyAdmin(token) : v; },
+    stop: () => { for (const v of all) v.stop(); },
+  };
+}
+
+/**
+ * The verifier of one issuer. With discovery, the first load runs in the background and
  * retries with backoff: an issuer that is down at boot never stops the mesh,
  * it only refuses OIDC logins until the keys load (static tokens are
  * unaffected). `fetchImpl` and `now` are seams for tests.
  */
 export function createOidcVerifier(
-  config: OidcConfig,
+  config: OidcConfig | ExtraIssuer,
   deps: { fetchImpl?: typeof fetch; now?: () => number; log?: (fields: Record<string, unknown>) => void } = {},
 ): OidcVerifier {
   const fetchImpl = deps.fetchImpl ?? fetch;
   const now = deps.now ?? Date.now;
   const log = deps.log ?? ((f) => console.log(JSON.stringify({ evt: 'oidc', ...f, at: Date.now() })));
+  const { algorithms, autoCreate } = issuerRules(config);
+  // null = the publicly trusted CAs, which only `public_ca` (or a local JWKS file, never fetched) leads to.
   const ca = config.caFile === null ? null : readFileSync(config.caFile, 'utf8');
   let keys: ReturnType<typeof createLocalJWKSet> | null = null;
   let kids = new Set<string>();
@@ -299,7 +440,7 @@ export function createOidcVerifier(
       if (inflight !== null) {
         try { await inflight; } catch { /* logged by the caller that started it */ }
       } else if (now() - lastFetch >= JWKS_REFETCH_MIN_MS) {
-        try { await refetch(); } catch (err) { log({ outcome: 'jwks_stale_refetch_failed', error: (err as Error).message, age_ms: now() - loadedAt }); }
+        try { await refetch(); } catch (err) { log({ outcome: 'jwks_stale_refetch_failed', issuer: config.issuer, error: (err as Error).message, age_ms: now() - loadedAt }); }
       }
       if (now() - loadedAt > JWKS_STALE_LIMIT_MS) return no('OIDC_NOT_READY');
     }
@@ -307,13 +448,13 @@ export function createOidcVerifier(
     try {
       header = JSON.parse(Buffer.from(token.split('.')[0]!, 'base64url').toString('utf8')) as typeof header;
     } catch { return no('MALFORMED'); }
-    if (!(OIDC_ALGORITHMS as readonly unknown[]).includes(header.alg)) return no('BAD_ALG');
+    if (!(algorithms as readonly unknown[]).includes(header.alg)) return no('BAD_ALG');
     if (typeof header.kid !== 'string' || header.kid === '') return no('NO_KID');
     if (!kids.has(header.kid)) {
       // A rotated key: refetch, but at most once a minute, so a stream of
       // made-up kids can't make the mesh hammer the issuer.
       if (config.jwksFile === null && now() - lastFetch >= JWKS_REFETCH_MIN_MS) {
-        try { await refetch(); } catch (err) { log({ outcome: 'jwks_refetch_failed', error: (err as Error).message }); }
+        try { await refetch(); } catch (err) { log({ outcome: 'jwks_refetch_failed', issuer: config.issuer, error: (err as Error).message }); }
       }
       if (!kids.has(header.kid)) return no('UNKNOWN_KID');
     }
@@ -322,7 +463,7 @@ export function createOidcVerifier(
       ({ payload } = await jwtVerify(token, keys, {
         issuer: config.issuer,
         audience,
-        algorithms: [...OIDC_ALGORITHMS],
+        algorithms: [...algorithms],
         typ: 'at+jwt',
         clockTolerance: OIDC_CLOCK_SKEW_S,
         requiredClaims: ['exp'],
@@ -351,39 +492,41 @@ export function createOidcVerifier(
 
   const verify = async (token: string): Promise<OidcResult> => {
     const claimed = claimedOf(token, config.idClaim);
+    const no = (reason: OidcRefusal) => ({ ok: false as const, reason, claimed, issuer: config.issuer });
     const c = await check(token, config.audience);
-    if (!c.ok) return { ok: false, reason: c.reason, claimed };
+    if (!c.ok) return no(c.reason);
     const { payload } = c;
     const identity = payload[config.idClaim];
-    if (typeof identity !== 'string' || identity === '') return { ok: false, reason: 'NO_IDENTITY', claimed };
+    if (typeof identity !== 'string' || identity === '') return no('NO_IDENTITY');
     // The mesh's id grammar, which has no `+` or `:`: an identity can't name
     // an alias or a remote address.
-    if (!LOCAL_ID_RE.test(identity)) return { ok: false, reason: 'BAD_IDENTITY', claimed };
+    if (!LOCAL_ID_RE.test(identity)) return no('BAD_IDENTITY');
     const sub = subOf(payload);
-    if (sub === null) return { ok: false, reason: 'NO_SUB', claimed };
+    if (sub === null) return no('NO_SUB');
     // W-1514 M9: an agent's own token only. A delegated (token-exchange) token
     // names an actor (RFC 8693 `act`), and an agent's client_credentials token
     // has its client id equal to its identity; anything else (a person's
     // exchanged token, another service's token) is not an agent login.
-    if (payload.act !== undefined) return { ok: false, reason: 'ACTOR_TOKEN', claimed };
-    if (payload.client_id !== identity) return { ok: false, reason: 'CLIENT_MISMATCH', claimed };
-    return { ok: true, identity, sub, exp: payload.exp! };
+    if (payload.act !== undefined) return no('ACTOR_TOKEN');
+    if (payload.client_id !== identity) return no('CLIENT_MISMATCH');
+    return { ok: true, identity, sub, exp: payload.exp!, issuer: config.issuer, autoCreate };
   };
 
   const adminAudience = config.adminAudience ?? null;
   const verifyAdmin = async (token: string): Promise<OidcAdminResult> => {
     const claimed = claimedOf(token, 'sub');
-    if (adminAudience === null) return { ok: false, reason: 'ADMIN_OFF', claimed };
+    const no = (reason: OidcRefusal) => ({ ok: false as const, reason, claimed, issuer: config.issuer });
+    if (adminAudience === null) return no('ADMIN_OFF');
     const c = await check(token, adminAudience);
-    if (!c.ok) return { ok: false, reason: c.reason, claimed };
+    if (!c.ok) return no(c.reason);
     const sub = subOf(c.payload);
-    if (sub === null) return { ok: false, reason: 'NO_SUB', claimed };
-    return { ok: true, sub, scopes: scopesOf(c.payload), exp: c.payload.exp! };
+    if (sub === null) return no('NO_SUB');
+    return { ok: true, sub, scopes: scopesOf(c.payload), exp: c.payload.exp!, issuer: config.issuer };
   };
 
   return {
-    issuer: config.issuer,
-    adminAudience,
+    issuers: [config.issuer],
+    takesAdmin: adminAudience !== null,
     ready: () => keys !== null,
     verify,
     verifyAdmin,

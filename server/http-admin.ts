@@ -137,7 +137,7 @@ function metricsAuthorized(req: http.IncomingMessage, metricsToken: string | nul
  * would make an agent of that name look like the admin.
  */
 export function noteTokenRequest(
-  db: Database, req: http.IncomingMessage, auth: { mode: 'admin'; sub?: string } | { mode: 'agent'; agentId: string },
+  db: Database, req: http.IncomingMessage, auth: { mode: 'admin'; sub?: string; issuer?: string } | { mode: 'agent'; agentId: string },
   route: string, tls: boolean, listener: 'admin' | 'ws',
 ): void {
   const scheme = tls ? 'https' : 'http';
@@ -147,7 +147,7 @@ export function noteTokenRequest(
     principal: auth.mode === 'admin' ? 'admin' : 'agent',
     agent_id: auth.mode === 'admin' ? null : auth.agentId,
     // R-406: an admin access token's caller; absent for the static token.
-    ...(auth.mode === 'admin' && auth.sub !== undefined ? { sub: auth.sub } : {}),
+    ...(auth.mode === 'admin' && auth.sub !== undefined ? { sub: auth.sub, issuer: auth.issuer ?? null } : {}),
     route, src_ip: srcIp, tls, listener, at: Date.now(),
   }));
   try {
@@ -194,6 +194,7 @@ export async function serveRoute(route: Route, ctx: AdminCtx, listener: 'admin' 
         actor: ctx.auth.mode,       // 'admin' | 'agent' | 'unauthenticated'
         // R-406: who, when the admin used an access token; null otherwise.
         sub: ctx.auth.mode === 'admin' ? ctx.auth.sub ?? null : null,
+        issuer: ctx.auth.mode === 'admin' ? ctx.auth.issuer ?? null : null,
         ...requestSource(req),
         // Which door: registration is served on the WS listener too.
         listener,
@@ -283,7 +284,7 @@ export function startHttpAdmin(
   // /metrics stays open only while nothing asks for a credential: no metrics
   // token, and the static switch not turned off.
   const metricsLocked = metricsToken !== null || !metricsStatic;
-  const adminOauth = tokenAuth.oidc !== null && tokenAuth.oidc.adminAudience !== null;
+  const adminOauth = tokenAuth.oidc !== null && tokenAuth.oidc.takesAdmin;
   /** R-406: the request's admin access token, verified; undefined when it carries none. */
   const adminJwtOf = async (req: http.IncomingMessage): Promise<OidcAdminResult | undefined> => {
     const bearer = req.headers['authorization'];
@@ -318,17 +319,18 @@ export function startHttpAdmin(
         const srcIp = normaliseIp(req.socket.remoteAddress);
         if (metricsLocked) {
           let via = metricsAuthorized(req, metricsToken, adminToken, adminTokenPrev, adminStatic);
-          let sub: string | null = null;
+          let by: { sub: string; issuer: string } | null = null;
           if (via === null) {
             const jwt = await adminJwtOf(req);
             if (jwt !== undefined && jwt.ok && jwt.scopes.has('mesh:metrics')) {
               via = 'metrics';
-              sub = jwt.sub;
+              by = { sub: jwt.sub, issuer: jwt.issuer };
             } else if (jwt !== undefined) {
               console.log(JSON.stringify({
                 evt: 'metrics.auth', outcome: 'failure',
                 reason: jwt.ok ? 'scope_missing' : `oidc_${jwt.reason.toLowerCase()}`,
                 ...(jwt.ok ? { sub: jwt.sub } : jwt.claimed !== null ? { sub_claimed: jwt.claimed } : {}),
+                issuer: jwt.issuer,
                 src_ip: srcIp, tls, at: Date.now(),
               }));
             }
@@ -340,7 +342,7 @@ export function startHttpAdmin(
           }
           // R-65 M4/M6: a token-authenticated scrape is logged and recorded
           // like any other token-authenticated request.
-          console.log(JSON.stringify({ evt: 'agent.http', principal: via, agent_id: null, ...(sub === null ? {} : { sub }), route: 'GET /metrics', src_ip: srcIp, tls, at: Date.now() }));
+          console.log(JSON.stringify({ evt: 'agent.http', principal: via, agent_id: null, ...(by ?? {}), route: 'GET /metrics', src_ip: srcIp, tls, at: Date.now() }));
           recordCaller(srcIp, via, scheme);
         } else {
           // Unauthenticated scrape: no credential to log, but still a caller —
@@ -398,7 +400,7 @@ export function startHttpAdmin(
       if (auth.mode !== 'unauthenticated') noteTokenRequest(db, req, auth, routeLabel(method, matched), tls, 'admin');
 
       if (matched) {
-        await serveRoute(matched, { req, res, db, url, params, agentIndex, observerIndex, peerIndex, forwarders, maxFileBytes, filesDir, auth, listeners: opts.listeners ?? [] }, 'admin');
+        await serveRoute(matched, { req, res, db, url, params, agentIndex, observerIndex, peerIndex, forwarders, maxFileBytes, filesDir, auth, oidcIssuers: tokenAuth.oidc?.issuers ?? [], listeners: opts.listeners ?? [] }, 'admin');
         return;
       }
 

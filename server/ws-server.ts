@@ -80,6 +80,8 @@ interface ConnState {
   /** R-406: the session's access-token `exp` (unix seconds), or null for a
    *  static-token session. Moves only on a successful re-auth. */
   tokenExp: number | null;
+  /** R-723: the issuer whose token opened the session; null when it wasn't an OIDC one. */
+  tokenIssuer: string | null;
 }
 
 /** R-335: how long after its first delivery an unacked row may be sent again
@@ -408,7 +410,7 @@ function handleAuthFrame(ctx: AuthCtx): void {
     ? (!oidc.ok ? `oidc_${oidc.reason.toLowerCase()}` : oidc.agentId !== agentId ? 'oidc_identity_mismatch' : null)
     : (!staticTokens ? 'static_tokens_off' : null);
   if (credentialRefusal !== null) {
-    logAuth(db, state, agentId, { refused: credentialRefusal, ...(oidc !== undefined ? { identity: oidc.ok ? oidc.agentId : oidc.claimed } : {}) });
+    logAuth(db, state, agentId, { refused: credentialRefusal, ...(oidc !== undefined ? { identity: oidc.ok ? oidc.agentId : oidc.claimed, issuer: oidc.issuer ?? null } : {}) });
     try {
       ws.send(JSON.stringify({ type: 'error', code: 'AUTH_FAILED', message: 'unknown agent' }));
     } catch (_) { /* ignore */ }
@@ -517,7 +519,7 @@ function handleAuthFrame(ctx: AuthCtx): void {
     // than dropped, and does not reconnect into a fight with itself.
     try { displaced.close(1008, 'displaced by a newer connection'); } catch (_) { /* ignore */ }
   }
-  logAuth(db, state, agentId, { displaced: displaced !== undefined && displaced !== ws, ...(state.alias !== null ? { alias: state.alias } : {}), ...(oidc !== undefined ? { via: 'oidc' } : {}) });
+  logAuth(db, state, agentId, { displaced: displaced !== undefined && displaced !== ws, ...(state.alias !== null ? { alias: state.alias } : {}), ...(oidc !== undefined ? { via: 'oidc', issuer: oidc.issuer ?? null } : {}) });
   // R-65 M6: the persisted per-agent report, and — for an observer — the
   // in-memory caller list too, which is where the operator looks for
   // non-agent callers.
@@ -1333,7 +1335,7 @@ export function startWsServer(
         if (params !== null) {
           void serveRoute(PEER_REGISTER_ROUTE, {
             req, res, db, url, params, agentIndex, observerIndex, peerIndex,
-            forwarders: {}, maxFileBytes, filesDir, auth: { mode: 'unauthenticated' },
+            forwarders: {}, maxFileBytes, filesDir, auth: { mode: 'unauthenticated' }, oidcIssuers: tokenAuth.oidc?.issuers ?? [],
           }, 'ws');
           return;
         }
@@ -1393,7 +1395,7 @@ export function startWsServer(
             noteTokenRequest(db, req, auth, routeLabel(req.method, route), tls, 'ws');
             await serveRoute(route, {
               req, res, db, url, params, agentIndex, observerIndex, peerIndex,
-              forwarders: {}, maxFileBytes, filesDir, auth,
+              forwarders: {}, maxFileBytes, filesDir, auth, oidcIssuers: tokenAuth.oidc?.issuers ?? [],
             }, 'ws');
           })();
           return;
@@ -1618,6 +1620,7 @@ export function startWsServer(
           })(),
           expiryTimer: null,
           tokenExp: null,
+          tokenIssuer: null,
         };
         registry.set(ws, state);
 
@@ -1720,7 +1723,7 @@ export function startWsServer(
               // Authenticated (agent or peer): no longer an unauthenticated socket.
               if (!state.authed) return;
               releasePreAuth();
-              if (oidc?.ok === true && oidc.exp !== null) { state.tokenExp = oidc.exp; armExpiry(oidc.exp); }
+              if (oidc?.ok === true && oidc.exp !== null) { state.tokenExp = oidc.exp; state.tokenIssuer = oidc.issuer; armExpiry(oidc.exp); }
             };
             // R-406: an OIDC access token — in the frame, or on the upgrade
             // when the frame has none — is verified first (async), then the
@@ -1925,8 +1928,8 @@ export function startWsServer(
         // reconnects with a fresh one.
         /**
          * R-406: an `auth` frame on an authenticated OIDC session. Accepted
-         * only if the token verifies, names the same identity (and the `sub`
-         * that identity is bound to), keeps the same alias, and expires later than the current one; then the session's
+         * only if the token verifies, is from the issuer the session began with
+         * (R-723), names the same identity (and the `sub` that identity is bound to there), keeps the same alias, and expires later than the current one; then the session's
          * deadline moves. Anything else is refused with REAUTH_REFUSED and the
          * session stays exactly as it was (its old deadline included).
          */
@@ -1946,11 +1949,13 @@ export function startWsServer(
           void tokenAuth.oidc.verify(token).then((v) => {
             if (ws.readyState !== WebSocket.OPEN) return;
             if (!v.ok) return refuse(`oidc_${v.reason.toLowerCase()}`);
+            // R-723: an agent that moves to another issuer logs in anew.
+            if (v.issuer !== state.tokenIssuer) return refuse('issuer_changed');
             if (v.identity !== state.identity) return refuse('identity_changed');
             // The subject the name is bound to (token-auth.ts), checked here too:
             // a re-auth is a login, so it is held to the same binding (and an
             // admin's unbind or rebind takes effect at the next re-auth).
-            const binding = subRefusal(db, v.identity, v.sub);
+            const binding = subRefusal(db, v.identity, v.issuer, v.sub);
             if (binding !== null) return refuse(binding === 'missing' ? 'agent_gone' : binding.toLowerCase());
             if (state.tokenExp === null || v.exp <= before || v.exp <= state.tokenExp) return refuse('exp_not_later');
             state.tokenExp = v.exp;
