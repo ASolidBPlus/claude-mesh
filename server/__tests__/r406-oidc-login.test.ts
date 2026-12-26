@@ -13,7 +13,7 @@ import * as net from 'net';
 import { createHmac } from 'node:crypto';
 import { writeFileSync } from 'fs';
 import { join } from 'path';
-import { openDb, registerAgent, aclGrant, insertMessage, getAgentById, setOidcSub } from '../db.ts';
+import { openDb, registerAgent, aclGrant, insertMessage, getAgentById, setOidcSub, stampOidcIssuer } from '../db.ts';
 import { hashToken } from '../auth.ts';
 import { startWsServer, WsServerHandle } from '../ws-server.ts';
 import { startHttpAdmin, HttpAdminHandle } from '../http-admin.ts';
@@ -180,6 +180,7 @@ describe('R-406 on the wire', () => {
     issuer = startIssuer(nextPort(), ca, [key]);
     const v = await readyVerifier(cfg(issuer.url));
     const tokenAuth = auth(v);
+    stampOidcIssuer(db, issuer.url); // as server.ts does at boot
     wsPort = nextPort();
     ws = await startWsServer(wsPort, db, 10_485_760, tmp('r406-ws-'), 0, new Map(), null, { tokenAuth });
     admin = await startHttpAdmin(0, db, 'adm', 10_485_760, tmp('r406-adm-'), ws.agentIndex, ws.observerIndex, new Map(), {}, { tokenAuth });
@@ -204,7 +205,7 @@ describe('R-406 on the wire', () => {
     console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
     for (const id of ['fred', 'bob']) registerAgent(db, { id, token_hash: hashToken(`${id}-tok`), hostname: 'h' });
     // Rows that predate OIDC log in by it only once an admin binds them (W-1514 H3).
-    for (const id of ['fred', 'bob']) setOidcSub(db, id, 'u-1');
+    for (const id of ['fred', 'bob']) setOidcSub(db, id, null, 'u-1');
   });
   afterEach(async () => {
     console.log = realLog;

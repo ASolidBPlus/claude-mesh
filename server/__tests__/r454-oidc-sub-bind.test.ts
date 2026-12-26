@@ -10,7 +10,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from
 import { Database } from 'bun:sqlite';
 import { WebSocket } from 'ws';
 import * as net from 'net';
-import { openDb, registerAgent, getAgentById, setOidcSub, aclGrant } from '../db.ts';
+import { openDb, registerAgent, getAgentById, setOidcSub, stampOidcIssuer, aclGrant } from '../db.ts';
 import { hashToken } from '../auth.ts';
 import { startWsServer, WsServerHandle } from '../ws-server.ts';
 import { startHttpAdmin, HttpAdminHandle } from '../http-admin.ts';
@@ -52,6 +52,7 @@ beforeEach(async () => {
   aclGrant(db, 'fred', 'bob', 'admin');
   aclGrant(db, 'bob', 'fred', 'admin');
   issuer = startIssuer(nextPort(), ca, [key]);
+  stampOidcIssuer(db, issuer.url); // as server.ts does at boot
   verifier = createOidcVerifier({ issuer: issuer.url, audience: 'mesh', idClaim: 'preferred_username', caFile: ca.caFile, jwksFile: null, adminAudience: 'mesh-admin' }, { log: () => {} });
   for (let i = 0; i < 50 && !verifier.ready(); i++) await delay(20);
   const tokenAuth = { oidc: verifier, staticTokens: true };
@@ -81,7 +82,7 @@ const adminTok = (scope: string) => accessToken(key, { iss: issuer!.url, aud: 'm
 
 describe('R-454 the admin agent view', () => {
   it('GET /agents and /agents/:id show oidc_sub (null when unbound), with the static token or mesh:agents:read', async () => {
-    setOidcSub(db, 'fred', 'u-fred');
+    setOidcSub(db, 'fred', issuer!.url, 'u-fred');
     for (const bearer of ['adm', await adminTok('mesh:agents:read')]) {
       const one = await call('GET', '/agents/fred', bearer);
       expect(one.status).toBe(200);
@@ -96,7 +97,7 @@ describe('R-454 the admin agent view', () => {
 describe('R-454 golden shapes', () => {
   // The agent view's fields, in order: a second, deliberate copy of formatAgent's
   // shape, so a field added or dropped is a reviewed change here too.
-  const VIEW_KEYS = ['id', 'hostname', 'online', 'capabilities', 'metadata', 'namespace', 'registered_at', 'last_seen', 'last_alive', 'last_responded', 'status', 'status_detail', 'status_at', 'tls_seen', 'oidc_sub'];
+  const VIEW_KEYS = ['id', 'hostname', 'online', 'capabilities', 'metadata', 'namespace', 'registered_at', 'last_seen', 'last_alive', 'last_responded', 'status', 'status_detail', 'status_at', 'tls_seen', 'oidc_sub', 'oidc_subs'];
 
   it('oidc_sub is always present in admin GET replies: null when unbound, never absent', async () => {
     const unbound = await call('GET', '/agents/bob', 'adm');
@@ -131,7 +132,7 @@ describe('R-454 mesh:agents:bind', () => {
   });
 
   it('GUARD: anything else is a 403 SCOPE_MISSING and changes nothing: no overwrite, no unbind, no other field', async () => {
-    setOidcSub(db, 'fred', 'u-fred');
+    setOidcSub(db, 'fred', issuer!.url, 'u-fred');
     const bind = await adminTok('mesh:agents:bind');
     const bodies: unknown[] = [
       { oidc_sub: 'u-other' },                                   // unconditional overwrite
@@ -186,7 +187,7 @@ describe('R-454 the conditional bind', () => {
   });
 
   it('GUARD: a row bound to another subject is a 409 OIDC_SUB_BOUND; nothing in the PATCH is applied; the refusal is logged with the admin\'s sub', async () => {
-    setOidcSub(db, 'fred', 'u-fred');
+    setOidcSub(db, 'fred', issuer!.url, 'u-fred');
     const r = await call('PATCH', '/agents/fred', await adminTok('mesh:agents:write'), { oidc_sub: 'u-intruder', if_unbound: true, namespace: 'moved' });
     expect(r.status).toBe(409);
     // Golden: the shape promised to fleet-mesh-manager on R-454.
@@ -202,7 +203,7 @@ describe('R-454 the conditional bind', () => {
   });
 
   it('GUARD: if_unbound needs a string oidc_sub and a boolean; anything else is a 400 and changes nothing', async () => {
-    setOidcSub(db, 'fred', 'u-fred');
+    setOidcSub(db, 'fred', issuer!.url, 'u-fred');
     for (const body of [{ oidc_sub: null, if_unbound: true }, { if_unbound: true }, { oidc_sub: 7, if_unbound: true }, { oidc_sub: 'u-x', if_unbound: 'yes' }, { oidc_sub: 'u-x', if_unbound: 1 }]) {
       expect((await call('PATCH', '/agents/fred', 'adm', body)).status).toBe(400);
     }
@@ -210,7 +211,7 @@ describe('R-454 the conditional bind', () => {
   });
 
   it('control: without if_unbound (or with false) the admin overwrites and unbinds, as before', async () => {
-    setOidcSub(db, 'fred', 'u-fred');
+    setOidcSub(db, 'fred', issuer!.url, 'u-fred');
     expect((await call('PATCH', '/agents/fred', 'adm', { oidc_sub: 'u-other' })).status).toBe(200);
     expect(getAgentById(db, 'fred')?.oidc_sub).toBe('u-other');
     expect((await call('PATCH', '/agents/fred', 'adm', { oidc_sub: 'u-third', if_unbound: false })).status).toBe(200);
@@ -238,8 +239,8 @@ describe('R-454 oidc_sub never reaches an agent', () => {
   }
 
   it('GUARD: a planted sentinel is in the admin view and in no WS frame or MCP reply an agent gets', async () => {
-    setOidcSub(db, 'fred', SENTINEL);
-    setOidcSub(db, 'bob', SENTINEL);
+    setOidcSub(db, 'fred', issuer!.url, SENTINEL);
+    setOidcSub(db, 'bob', issuer!.url, SENTINEL);
     // Positive control: the sentinel is reachable where it belongs.
     expect(JSON.stringify((await call('GET', '/agents/fred', 'adm')).json)).toContain(SENTINEL);
 

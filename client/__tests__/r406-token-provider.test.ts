@@ -44,7 +44,7 @@ async function bus(): Promise<number> {
   for (let i = 0; i < 50 && !verifier.ready(); i++) await wait(20);
   const db = openDb(':memory:');
   registerAgent(db, { id: 'fred', token_hash: hashToken('fred-tok'), hostname: 'h' });
-  setOidcSub(db, 'fred', 'u-fred');
+  setOidcSub(db, 'fred', issuer.url, 'u-fred');
   aclGrant(db, 'fred', 'fred', 'admin');
   const port = nextPort();
   ws = await startWsServer(port, db, 10_485_760, join(tmp('r406-sdk-files-'), 'f'), 0, new Map(), null, { tokenAuth: { oidc: verifier, staticTokens: true } });

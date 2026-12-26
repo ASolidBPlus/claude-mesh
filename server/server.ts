@@ -1,11 +1,11 @@
 import { openDb, countPlusAgentIds, findPeerAliasCollisions, findInvalidTopicNames, findTopicPrefixAgents, listPeers, listOutboundPeers,
-  findUngrammaticalAgentIds, findUngrammaticalTopicNames } from './db.ts';
+  findUngrammaticalAgentIds, findUngrammaticalTopicNames, stampOidcIssuer } from './db.ts';
 import { setPeerUpSource, applyTrafficClasses } from './metrics.ts';
 import { parseTrafficClasses, type ClassRule } from './traffic-classes.ts';
 import { startBorder, forwarders } from './border.ts';
 import { parsePlaintextPeerCidrs, applyPlaintextPeerCidrs, type PlaintextCidr } from './plaintext-peers.ts';
 import { loadTls, expiryWarning, type ServerTls } from './tls-config.ts';
-import { parseTokenAuthConfig, createOidcVerifier, type TokenAuthConfig } from './oidc.ts';
+import { parseTokenAuthConfig, createOidcVerifiers, issuerRules, type TokenAuthConfig } from './oidc.ts';
 import { startWsServer, WsServerHandle, PRE_AUTH_LIMITS, DEFAULT_REDELIVERY_WINDOW_MS } from './ws-server.ts';
 import { startMcpServer, McpServerHandle } from './mcp-server.ts';
 import { startHttpAdmin, HttpAdminHandle } from './http-admin.ts';
@@ -416,11 +416,20 @@ async function main() {
   const observerIndex = new Map<string, WebSocket>();
 
   let wsHandle: WsServerHandle;
+  // R-723: the ids in agents.oidc_sub are the primary issuer's, said once for
+  // this database. A later boot with another primary leaves them whose they are.
+  if (config.tokenAuth.oidc !== null) {
+    const primary = config.tokenAuth.oidc.issuer;
+    const s = stampOidcIssuer(db, primary);
+    if (s.stamped) console.log(JSON.stringify({ evt: 'db.oidc_subs_stamped', issuer: s.issuer, bound: s.bound, at: Date.now() }));
+    else if (s.issuer !== primary) console.log(JSON.stringify({ evt: 'db.oidc_primary_changed', issuer: primary, column_issuer: s.issuer, msg: 'existing ids stay those of column_issuer', at: Date.now() }));
+  }
+
   // R-406: the OIDC verifier, when configured. Its JWKS loads in the
   // background and retries with backoff, so an issuer that's down never stops
   // the mesh: OIDC logins are refused until the keys load, static tokens work.
   const tokenAuth = {
-    oidc: config.tokenAuth.oidc === null ? null : createOidcVerifier(config.tokenAuth.oidc),
+    oidc: config.tokenAuth.oidc === null ? null : createOidcVerifiers(config.tokenAuth.oidc, config.tokenAuth.extraIssuers ?? []),
     staticTokens: config.tokenAuth.staticTokens,
   };
 
@@ -498,6 +507,13 @@ async function main() {
     oidc: config.tokenAuth.oidc === null ? 'off' : `on ${config.tokenAuth.oidc.issuer}`,
     // Where the issuer's keys are fetched from, when not from the issuer itself.
     oidc_keys_url: config.tokenAuth.oidc?.keysUrl ?? null,
+    // R-723: every issuer, the primary first, with what it may do.
+    oidc_issuers: (config.tokenAuth.oidc === null ? [] : [config.tokenAuth.oidc, ...(config.tokenAuth.extraIssuers ?? [])]).map((i) => ({
+      issuer: i.issuer, audience: i.audience, admin_audience: i.adminAudience ?? null, keys_url: i.keysUrl ?? null,
+      algorithms: issuerRules(i).algorithms,
+      ca: i.caFile !== null ? 'pinned' : i.jwksFile !== null ? 'local_jwks' : 'public',
+      auto_create: issuerRules(i).autoCreate,
+    })),
     static_tokens: config.tokenAuth.staticTokens ? 'on' : 'off',
     // And how the admin API and /metrics may be reached.
     admin_oidc_audience: config.tokenAuth.oidc?.adminAudience ?? null,

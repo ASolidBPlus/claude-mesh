@@ -34,7 +34,8 @@ export interface Agent {
       or null. Once set, a plaintext auth for it is refused. Optional for the
       same reason as the status fields: older readers and test literals. */
   tls_seen?: number | null;
-  /** R-406: the OIDC subject this agent's name is bound to; null until its first OIDC login. */
+  /** R-406: the OIDC subject this agent's name is bound to at ONE issuer, the stamped one (R-723,
+      stampOidcIssuer). A login is never compared with it: agent_oidc_subs is what every check reads. */
   oidc_sub?: string | null;
   /** R-65 M6: the agent's most recent authenticated contact on ANY channel —
       a WS auth or an agent-token HTTP request — and when it last used a
@@ -601,6 +602,41 @@ export function openDb(path: string): Database {
     db.transaction(() => { db.exec('ALTER TABLE agents ADD COLUMN oidc_sub TEXT'); })();
   }
 
+  // R-723 migration: an agent's subject at EACH issuer. Additive, so the build
+  // before it still opens this file and works on `agents.oidc_sub` alone.
+  //
+  // `oidc_column_issuer` is one row: whose ids `agents.oidc_sub` holds. It is
+  // written once (stampOidcIssuer) and never again.
+  //
+  // TRIGGERS, not code, keep the two in step, because the build before this
+  // one writes the column and deletes agents without knowing the table. After
+  // a rollback, a binding made or removed by it is in the table when this
+  // build comes back, and a deleted agent's ids at every issuer are gone, so
+  // whoever takes the name next doesn't inherit them.
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_oidc_subs (
+        agent_id TEXT NOT NULL,
+        issuer   TEXT NOT NULL,
+        sub      TEXT NOT NULL,
+        PRIMARY KEY (agent_id, issuer)
+      );
+      CREATE TABLE IF NOT EXISTS oidc_column_issuer (
+        one    INTEGER PRIMARY KEY CHECK (one = 1),
+        issuer TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS agents_oidc_sub_to_issuer AFTER UPDATE OF oidc_sub ON agents
+      BEGIN
+        DELETE FROM agent_oidc_subs WHERE agent_id = NEW.id AND issuer = (SELECT issuer FROM oidc_column_issuer);
+        INSERT INTO agent_oidc_subs (agent_id, issuer, sub)
+          SELECT NEW.id, issuer, NEW.oidc_sub FROM oidc_column_issuer WHERE NEW.oidc_sub IS NOT NULL;
+      END;
+      CREATE TRIGGER IF NOT EXISTS agents_delete_oidc_subs AFTER DELETE ON agents
+      BEGIN
+        DELETE FROM agent_oidc_subs WHERE agent_id = OLD.id;
+      END;
+    `);
+  })();
 
 
   // F3 migration: observer grants made before federation existed are LOCAL-ONLY.
@@ -776,9 +812,52 @@ export function registerAgent(
  * if_unbound). A login never binds an existing row,
  * so a row that predates OIDC can't be claimed by whoever logs in first.
  * The binding goes with the row: deleting the agent frees the name.
+ *
+ * R-723: a subject means something only at its own issuer, so `issuer` is a
+ * required argument everywhere. null is a mesh with no issuer configured: an
+ * admin may bind before OIDC is switched on, and the first issuer it is then
+ * started with gets that id (stampOidcIssuer).
  */
-export function setOidcSub(db: Database, id: string, sub: string | null): boolean {
-  return db.prepare('UPDATE agents SET oidc_sub = ? WHERE id = ?').run(sub, id).changes > 0;
+export function setOidcSub(db: Database, id: string, issuer: string | null, sub: string | null): boolean {
+  if (inOidcColumn(db, issuer)) return db.prepare('UPDATE agents SET oidc_sub = ? WHERE id = ?').run(sub, id).changes > 0;
+  if (sub === null) {
+    db.prepare('DELETE FROM agent_oidc_subs WHERE agent_id = ? AND issuer = ?').run(id, issuer);
+    return getAgentById(db, id) !== null;
+  }
+  return db.prepare(`
+    INSERT INTO agent_oidc_subs (agent_id, issuer, sub) SELECT id, ?, ? FROM agents WHERE id = ?
+    ON CONFLICT (agent_id, issuer) DO UPDATE SET sub = excluded.sub
+  `).run(issuer, sub, id).changes > 0;
+}
+
+/** Whether this issuer's ids are kept in `agents.oidc_sub`; its trigger then writes agent_oidc_subs. */
+function inOidcColumn(db: Database, issuer: string | null): boolean {
+  return issuer === null || issuer === oidcColumnIssuer(db);
+}
+
+/** Whose ids `agents.oidc_sub` holds, or null before the first start with an issuer. */
+export function oidcColumnIssuer(db: Database): string | null {
+  return (db.prepare('SELECT issuer FROM oidc_column_issuer').get() as { issuer: string } | null)?.issuer ?? null;
+}
+
+/**
+ * R-723: say, once for the life of this database, whose ids `agents.oidc_sub`
+ * holds, and copy them into agent_oidc_subs as that issuer's. Called at every
+ * boot with the primary issuer.
+ *
+ * ★ A later boot with ANOTHER primary changes nothing. Stamping again would
+ * turn one issuer's ids into the other's, and let whoever holds such an id at
+ * the new issuer log in as an agent they never were.
+ */
+export function stampOidcIssuer(db: Database, primary: string): { stamped: boolean; issuer: string; bound: number } {
+  return db.transaction(() => {
+    const had = oidcColumnIssuer(db);
+    if (had !== null) return { stamped: false, issuer: had, bound: 0 };
+    db.prepare('INSERT INTO oidc_column_issuer (one, issuer) VALUES (1, ?)').run(primary);
+    db.prepare('INSERT INTO agent_oidc_subs (agent_id, issuer, sub) SELECT id, ?, oidc_sub FROM agents WHERE oidc_sub IS NOT NULL').run(primary);
+    const { n } = db.prepare('SELECT count(*) AS n FROM agent_oidc_subs').get() as { n: number };
+    return { stamped: true, issuer: primary, bound: n };
+  })();
 }
 
 /**
@@ -786,16 +865,37 @@ export function setOidcSub(db: Database, id: string, sub: string | null): boolea
  * statement, so two binders can't both win. False when it is bound to another
  * subject (or there is no row).
  */
-export function bindOidcSubIfUnbound(db: Database, id: string, sub: string): boolean {
-  return db.prepare('UPDATE agents SET oidc_sub = ? WHERE id = ? AND (oidc_sub IS NULL OR oidc_sub = ?)').run(sub, id, sub).changes > 0;
+export function bindOidcSubIfUnbound(db: Database, id: string, issuer: string | null, sub: string): boolean {
+  if (inOidcColumn(db, issuer)) return db.prepare('UPDATE agents SET oidc_sub = ? WHERE id = ? AND (oidc_sub IS NULL OR oidc_sub = ?)').run(sub, id, sub).changes > 0;
+  return db.prepare(`
+    INSERT INTO agent_oidc_subs (agent_id, issuer, sub) SELECT id, ?, ? FROM agents WHERE id = ?
+    ON CONFLICT (agent_id, issuer) DO UPDATE SET sub = excluded.sub WHERE sub = excluded.sub
+  `).run(issuer, sub, id).changes > 0;
 }
 
-/** How a login's `sub` stands against the row's binding. */
-export function oidcSubState(db: Database, id: string, sub: string): 'bound' | 'unbound' | 'mismatch' | 'missing' {
-  const row = db.prepare('SELECT oidc_sub FROM agents WHERE id = ?').get(id) as { oidc_sub: string | null } | null;
-  if (row === null) return 'missing';
-  if (row.oidc_sub === null) return 'unbound';
-  return row.oidc_sub === sub ? 'bound' : 'mismatch';
+/** How a login's `sub` stands against the row's binding at the issuer that signed it. */
+export function oidcSubState(db: Database, id: string, issuer: string, sub: string): 'bound' | 'unbound' | 'mismatch' | 'missing' {
+  if (getAgentById(db, id) === null) return 'missing';
+  const bound = oidcSubsOf(db, id)[issuer];
+  if (bound === undefined) return 'unbound';
+  return bound === sub ? 'bound' : 'mismatch';
+}
+
+/** An agent's subjects, by issuer. */
+export function oidcSubsOf(db: Database, id: string): Record<string, string> {
+  const rows = db.prepare('SELECT issuer, sub FROM agent_oidc_subs WHERE agent_id = ? ORDER BY issuer').all(id) as { issuer: string; sub: string }[];
+  return Object.fromEntries(rows.map((r) => [r.issuer, r.sub]));
+}
+
+/** Every agent's subjects, by agent id, in one read for the list. */
+export function allOidcSubs(db: Database): Map<string, Record<string, string>> {
+  const out = new Map<string, Record<string, string>>();
+  for (const r of db.prepare('SELECT agent_id, issuer, sub FROM agent_oidc_subs ORDER BY issuer').all() as { agent_id: string; issuer: string; sub: string }[]) {
+    const subs = out.get(r.agent_id) ?? {};
+    subs[r.issuer] = r.sub;
+    out.set(r.agent_id, subs);
+  }
+  return out;
 }
 
 export function getAgentById(db: Database, id: string): Agent | null {
@@ -1220,6 +1320,8 @@ export function deleteAgent(db: Database, id: string): string[] {
     // R-377: and every grant naming one of its aliases, or a re-registered
     // agent under the same name would inherit them through `fred+x`.
     db.prepare('DELETE FROM acl WHERE from_agent = ? OR to_agent = ? OR from_agent GLOB ? OR to_agent GLOB ?').run(id, id, aliases, aliases);
+    // R-723: its ids at every issuer go by a trigger on this (agents_delete_oidc_subs),
+    // so they go when the build before this one deletes the agent, too.
     db.prepare('DELETE FROM agents WHERE id = ?').run(id);
 
     return purged.map(r => r.file_path);

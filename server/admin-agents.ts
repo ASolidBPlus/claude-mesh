@@ -15,7 +15,7 @@ import {
   generateToken, hashToken,
 } from './auth.ts';
 import {
-  Agent, RESERVED_ALIAS, agentIdRefusal, clearTlsLatch, deleteAgent, rotateAgentToken, getAgentById, getLivePeerKeyForAlias, getPeerByAlias, listAgents, registerAgent, bindOidcSubIfUnbound, setOidcSub, updateAgent,
+  Agent, RESERVED_ALIAS, agentIdRefusal, clearTlsLatch, deleteAgent, rotateAgentToken, getAgentById, getLivePeerKeyForAlias, getPeerByAlias, listAgents, registerAgent, allOidcSubs, bindOidcSubIfUnbound, oidcSubsOf, setOidcSub, updateAgent,
 } from './db.ts';
 import type { AdminCtx } from './admin-ctx.ts';
 import { readBody, formatAgent, recordAdminAuth } from './admin-ctx.ts';
@@ -146,15 +146,16 @@ export async function handleAgentPost(ctx: AdminCtx): Promise<void> {
     evt: 'agent.registered', agent_id: id, hostname, namespace, at: Date.now(),
   }));
   res.writeHead(201, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ ...formatAgent(agent), token: rawToken }));
+  res.end(JSON.stringify({ ...formatAgent(agent, {}, null), token: rawToken }));
 }
 
 export function handleAgentGet(ctx: AdminCtx): void {
   const { res, db, url } = ctx;
   const onlineOnly = url.searchParams.get('online') === 'true';
   const agents = listAgents(db, onlineOnly);
+  const subs = allOidcSubs(db);
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify(agents.map(formatAgent)));
+  res.end(JSON.stringify(agents.map((a) => formatAgent(a, subs.get(a.id) ?? {}, ctx.oidcIssuers[0] ?? null))));
 }
 
 export function handleAgentById(ctx: AdminCtx): void {
@@ -167,7 +168,7 @@ export function handleAgentById(ctx: AdminCtx): void {
     return;
   }
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify(formatAgent(agent)));
+  res.end(JSON.stringify(formatAgent(agent, oidcSubsOf(db, agent.id), ctx.oidcIssuers[0] ?? null)));
 }
 
 /**
@@ -305,17 +306,19 @@ export async function handleAgentPatch(ctx: AdminCtx): Promise<void> {
   }
 
   // R-454: mesh:agents:bind (fleet-mesh-manager) may do exactly one thing
-  // here: a conditional bind, {oidc_sub: "<string>", if_unbound: true} and
-  // nothing else, so it can never overwrite, unbind or change anything more.
+  // here: a conditional bind, {oidc_sub: "<string>", if_unbound: true}, for
+  // the primary issuer or the one `oidc_issuer` names (R-723), and nothing
+  // else, so it can never overwrite, unbind or change anything more.
   if (ctx.auth.mode === 'admin' && ctx.auth.grantedBy === 'mesh:agents:bind') {
     const keys = Object.keys(body ?? {}).sort();
     const exact = typeof body === 'object' && body !== null && !Array.isArray(body)
-      && keys.length === 2 && keys[0] === 'if_unbound' && keys[1] === 'oidc_sub'
+      && ['if_unbound,oidc_sub', 'if_unbound,oidc_issuer,oidc_sub'].includes(keys.join())
+      && (body.oidc_issuer === undefined || typeof body.oidc_issuer === 'string')
       && body.if_unbound === true && typeof body.oidc_sub === 'string';
     if (!exact) {
-      recordAdminAuth(req, 'failure', 'scope_missing', 'admin', { sub: ctx.auth.sub ?? null });
+      recordAdminAuth(req, 'failure', 'scope_missing', 'admin', { sub: ctx.auth.sub, issuer: ctx.auth.issuer });
       res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'mesh:agents:bind allows only {"oidc_sub": "<subject>", "if_unbound": true}; anything else needs mesh:agents:write', code: 'SCOPE_MISSING' }));
+      res.end(JSON.stringify({ error: 'mesh:agents:bind allows only {"oidc_sub": "<subject>", "if_unbound": true}, with or without "oidc_issuer"; anything else needs mesh:agents:write', code: 'SCOPE_MISSING' }));
       return;
     }
   }
@@ -364,6 +367,19 @@ export async function handleAgentPatch(ctx: AdminCtx): Promise<void> {
     oidcSub = { value: v };
   }
 
+  // R-723: whose subject it is. Absent means the primary issuer, as it did when
+  // there was only one (null when OIDC is off: the first issuer's, later).
+  let issuer = ctx.oidcIssuers[0] ?? null;
+  if (Object.prototype.hasOwnProperty.call(body, 'oidc_issuer')) {
+    const v = body.oidc_issuer;
+    if (oidcSub === null || typeof v !== 'string' || !ctx.oidcIssuers.includes(v)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'oidc_issuer must be one of the issuers this mesh takes, beside an oidc_sub', code: 'OIDC_ISSUER_UNKNOWN' }));
+      return;
+    }
+    issuer = v;
+  }
+
   // R-454: `if_unbound: true` binds only a row that is unbound (or already
   // bound to the same subject), so a caller binding at spawn (spawner-web) can
   // never overwrite someone else's binding. It needs a string oidc_sub.
@@ -376,36 +392,36 @@ export async function handleAgentPatch(ctx: AdminCtx): Promise<void> {
     }
     ifUnbound = body.if_unbound;
   }
-  const bySub = ctx.auth.mode === 'admin' ? ctx.auth.sub ?? null : null;
+  const by = ctx.auth.mode === 'admin' ? { by_sub: ctx.auth.sub ?? null, by_issuer: ctx.auth.issuer ?? null } : { by_sub: null, by_issuer: null };
 
   // The bind, the check and the other fields in one transaction: a refused
   // conditional bind changes nothing.
   const updated = db.transaction(() => {
     if (oidcSub !== null) {
       if (ifUnbound) {
-        if (!bindOidcSubIfUnbound(db, id, oidcSub.value as string)) return null;
+        if (!bindOidcSubIfUnbound(db, id, issuer, oidcSub.value as string)) return null;
       } else {
-        setOidcSub(db, id, oidcSub.value);
+        setOidcSub(db, id, issuer, oidcSub.value);
       }
     }
     return updateAgent(db, id, fields);
   })();
   if (updated === null) {
-    console.log(JSON.stringify({ evt: 'agent.oidc_sub_refused', agent_id: id, reason: 'OIDC_SUB_BOUND', by_sub: bySub, at: Date.now() }));
+    console.log(JSON.stringify({ evt: 'agent.oidc_sub_refused', agent_id: id, oidc_issuer: issuer, reason: 'OIDC_SUB_BOUND', ...by, at: Date.now() }));
     res.writeHead(409, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'the agent is bound to another subject; unbind it (oidc_sub: null) first to rebind', code: 'OIDC_SUB_BOUND' }));
     return;
   }
   if (oidcSub !== null) {
     console.log(JSON.stringify({
-      evt: 'agent.oidc_sub_set', agent_id: id, oidc_sub: oidcSub.value,
+      evt: 'agent.oidc_sub_set', agent_id: id, oidc_sub: oidcSub.value, oidc_issuer: issuer,
       ...(ifUnbound ? { if_unbound: true } : {}),
       // Who did it: the admin's own `sub` when they used an access token.
-      by_sub: bySub,
+      ...by,
       at: Date.now(),
     }));
   }
   res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify(formatAgent(updated as Agent)));
+  res.end(JSON.stringify(formatAgent(updated as Agent, oidcSubsOf(db, id), ctx.oidcIssuers[0] ?? null)));
 }
 

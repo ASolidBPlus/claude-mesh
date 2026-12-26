@@ -13,6 +13,10 @@
  * (OIDC_UNBOUND), and a different `sub` is refused (SUB_MISMATCH), so a row
  * that predates OIDC, or a name renamed or reused in the issuer, can't be
  * taken over.
+ *
+ * R-723: with more than one issuer, a name is bound at each of them apart. A
+ * token's `sub` is compared only with the one bound for the issuer that signed
+ * it, and an extra issuer creates no agent unless its config says it may.
  */
 import type { Database } from 'bun:sqlite';
 import { generateToken, hashToken } from './auth.ts';
@@ -28,8 +32,8 @@ export interface TokenAuth {
 export const STATIC_ONLY: TokenAuth = { oidc: null, staticTokens: true };
 
 export type AgentAuthResult =
-  | { ok: true; agentId: string; via: 'static' | 'oidc'; exp: number | null; created: boolean }
-  | { ok: false; reason: OidcRefusal | 'OIDC_OFF' | 'STATIC_TOKENS_OFF' | 'UNKNOWN_TOKEN' | 'IDENTITY_UNAVAILABLE' | 'SUB_MISMATCH' | 'OIDC_UNBOUND'; claimed: string | null };
+  | { ok: true; agentId: string; via: 'static' | 'oidc'; exp: number | null; created: boolean; /** Who signed the token; null for a static one. */ issuer: string | null }
+  | { ok: false; reason: OidcRefusal | 'OIDC_OFF' | 'STATIC_TOKENS_OFF' | 'UNKNOWN_TOKEN' | 'IDENTITY_UNAVAILABLE' | 'SUB_MISMATCH' | 'OIDC_UNBOUND'; claimed: string | null; issuer?: string | null };
 
 export const isOidcToken = (token: string) => looksLikeJwt(token);
 
@@ -40,33 +44,36 @@ export const isOidcToken = (token: string) => looksLikeJwt(token);
 export async function authenticateJwt(db: Database, token: string, auth: TokenAuth): Promise<AgentAuthResult> {
   if (auth.oidc === null) return { ok: false, reason: 'OIDC_OFF', claimed: null };
   const v = await auth.oidc.verify(token);
-  if (!v.ok) return { ok: false, reason: v.reason, claimed: v.claimed };
-  const binding = subRefusal(db, v.identity, v.sub);
+  if (!v.ok) return { ok: false, reason: v.reason, claimed: v.claimed, issuer: v.issuer };
+  const no = (reason: Extract<AgentAuthResult, { ok: false }>['reason']) => ({ ok: false as const, reason, claimed: v.identity, issuer: v.issuer });
+  const binding = subRefusal(db, v.identity, v.issuer, v.sub);
   if (binding !== 'missing') {
-    if (binding !== null) return { ok: false, reason: binding, claimed: v.identity };
-    return { ok: true, agentId: v.identity, via: 'oidc', exp: v.exp, created: false };
+    if (binding !== null) return no(binding);
+    return { ok: true, agentId: v.identity, via: 'oidc', exp: v.exp, created: false, issuer: v.issuer };
   }
+  // R-723: a free name can't be taken through an issuer that isn't meant to bring in new agents.
+  if (!v.autoCreate) return no('OIDC_UNBOUND');
   // First login: registration's rules for a new id (handleAgentPost), and no
   // token anyone holds. The hash is of a random value thrown away at once, so
   // the agent's only way in is the issuer.
-  if (agentIdRefusal(v.identity) !== null) return { ok: false, reason: 'BAD_IDENTITY', claimed: v.identity };
+  if (agentIdRefusal(v.identity) !== null) return no('BAD_IDENTITY');
   if (v.identity === RESERVED_ALIAS || getPeerByAlias(db, v.identity) !== null || getLivePeerKeyForAlias(db, v.identity, Date.now()) !== null) {
-    return { ok: false, reason: 'IDENTITY_UNAVAILABLE', claimed: v.identity };
+    return no('IDENTITY_UNAVAILABLE');
   }
   db.transaction(() => {
     registerAgent(db, { id: v.identity, token_hash: hashToken(generateToken()), hostname: `claude-${v.identity}` });
-    setOidcSub(db, v.identity, v.sub);
+    setOidcSub(db, v.identity, v.issuer, v.sub);
   })();
-  console.log(JSON.stringify({ evt: 'agent.registered', agent_id: v.identity, via: 'oidc', at: Date.now() }));
-  return { ok: true, agentId: v.identity, via: 'oidc', exp: v.exp, created: true };
+  console.log(JSON.stringify({ evt: 'agent.registered', agent_id: v.identity, via: 'oidc', issuer: v.issuer, at: Date.now() }));
+  return { ok: true, agentId: v.identity, via: 'oidc', exp: v.exp, created: true, issuer: v.issuer };
 }
 
 /**
- * Why an OIDC login (or re-auth, ws-server) as `id` with `sub` is refused, or
- * null when the row is bound to that `sub`; 'missing' when there is no row.
+ * Why an OIDC login (or re-auth, ws-server) as `id` with `issuer`'s `sub` is
+ * refused, or null when the row is bound to that `sub` there; 'missing' when there is no row.
  */
-export function subRefusal(db: Database, id: string, sub: string): 'SUB_MISMATCH' | 'OIDC_UNBOUND' | 'missing' | null {
-  const state = oidcSubState(db, id, sub);
+export function subRefusal(db: Database, id: string, issuer: string, sub: string): 'SUB_MISMATCH' | 'OIDC_UNBOUND' | 'missing' | null {
+  const state = oidcSubState(db, id, issuer, sub);
   return state === 'bound' ? null : state === 'unbound' ? 'OIDC_UNBOUND' : state === 'mismatch' ? 'SUB_MISMATCH' : 'missing';
 }
 
@@ -75,5 +82,5 @@ export async function authenticateAgentCredential(db: Database, token: string, a
   if (isOidcToken(token)) return authenticateJwt(db, token, auth);
   if (!auth.staticTokens) return { ok: false, reason: 'STATIC_TOKENS_OFF', claimed: null };
   const agent = getAgentByToken(db, token);
-  return agent === null ? { ok: false, reason: 'UNKNOWN_TOKEN', claimed: null } : { ok: true, agentId: agent.id, via: 'static', exp: null, created: false };
+  return agent === null ? { ok: false, reason: 'UNKNOWN_TOKEN', claimed: null } : { ok: true, agentId: agent.id, via: 'static', exp: null, created: false, issuer: null };
 }

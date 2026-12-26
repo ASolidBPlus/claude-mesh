@@ -154,14 +154,15 @@ export function credentialReason(req: http.IncomingMessage): 'absent' | 'invalid
  * shared between holders, so this records that the credential was used and
  * from where, never by whom. It lands ALONGSIDE the token shed, not instead of
  * it. An admin ACCESS token (R-406) does name its caller, and `sub` carries it;
- * on a refused one, `sub_claimed` is what the token said, unverified.
+ * on a refused one, `sub_claimed` is what the token said, unverified. `issuer`
+ * is whose `sub` it is (R-723): two issuers may give two callers the same one.
  */
 export function recordAdminAuth(
   req: http.IncomingMessage,
   outcome: 'success' | 'failure',
   reason: string | null,
   mode: NonNullable<Route['auth']> | 'admin',
-  who: { sub?: string | null; subClaimed?: string | null } = {},
+  who: { sub?: string | null | undefined; subClaimed?: string | null; issuer?: string | null | undefined } = {},
 ): void {
   incAdminAuth(outcome);
   let path = req.url ?? '';
@@ -178,6 +179,7 @@ export function recordAdminAuth(
     // admin attempts on those routes.
     route_admits_agents: mode === 'agentOrAdmin',
     sub: who.sub ?? null,
+    issuer: who.issuer ?? null,
     ...(who.subClaimed !== undefined && who.subClaimed !== null ? { sub_claimed: who.subClaimed } : {}),
     ...requestSource(req),
     at: Date.now(),
@@ -207,8 +209,8 @@ export interface ForwarderRegistry {
   stop?: (alias: string) => void;
 }
 
-/** `sub` is set when the admin authenticated with an access token (R-406); absent for the static token. */
-export type AuthResult = { mode: 'admin'; sub?: string; grantedBy?: AdminScope } | { mode: 'agent'; agentId: string } | { mode: 'unauthenticated' };
+/** `sub` (and its `issuer`) is set when the admin authenticated with an access token (R-406); absent for the static token. */
+export type AuthResult = { mode: 'admin'; sub?: string; issuer?: string; grantedBy?: AdminScope } | { mode: 'agent'; agentId: string } | { mode: 'unauthenticated' };
 
 // Resolve auth for a route that accepts EITHER the admin token OR an agent's
 // own bearer token. Admin is checked FIRST (exact, timing-safe) — if the token
@@ -241,7 +243,7 @@ export function resolveAuth(
     }
     if (agentVerdict !== undefined) {
       if (agentVerdict.ok) return { mode: 'agent', agentId: agentVerdict.agentId };
-      console.log(JSON.stringify({ evt: 'agent.http', refused: agentVerdict.reason.toLowerCase(), identity: agentVerdict.claimed, at: Date.now() }));
+      console.log(JSON.stringify({ evt: 'agent.http', refused: agentVerdict.reason.toLowerCase(), identity: agentVerdict.claimed, issuer: agentVerdict.issuer ?? null, at: Date.now() }));
     } else {
       const agent = getAgentByToken(db, token);
       if (agent !== null) {
@@ -254,7 +256,8 @@ export function resolveAuth(
   return null;
 }
 
-export function formatAgent(agent: Agent): Record<string, unknown> {
+/** `subs` are the agent's own, by issuer (oidcSubsOf), and `primary` the issuer whose one is `oidc_sub`. */
+export function formatAgent(agent: Agent, subs: Record<string, string>, primary: string | null): Record<string, unknown> {
   return {
     id: agent.id,
     hostname: agent.hostname,
@@ -275,10 +278,12 @@ export function formatAgent(agent: Agent): Record<string, unknown> {
     // R-65: when the agent first authenticated over TLS, or null. Non-null =
     // latched: a plaintext auth for it is refused until an admin clears it.
     tls_seen: agent.tls_seen ?? null,
-    // R-454: the OIDC subject the name is bound to, or null. Admin replies
+    // R-454: the OIDC subject the name is bound to at the primary issuer, or
+    // null; R-723: `oidc_subs` has every issuer's. Admin replies
     // only: this is used by the admin agent routes alone, and the views agents
     // get (presence_list, mesh_discover) list their own fields.
-    oidc_sub: agent.oidc_sub ?? null,
+    oidc_sub: primary === null ? agent.oidc_sub ?? null : subs[primary] ?? null,
+    oidc_subs: subs,
   };
 }
 
@@ -314,6 +319,8 @@ export interface AdminCtx {
   // routes it is 'admin' or the specific agent. Handlers that don't scope by
   // caller ignore it.
   auth: AuthResult;
+  /** R-723: the configured issuers, the primary first; empty when OIDC is off. */
+  oidcIssuers: readonly string[];
   /** R-65 M6: every listener the bus runs, for GET /connections. Absent on a
    *  ctx built outside the admin listener (the WS door). */
   listeners?: { name: string; port: number | 'off'; scheme: string }[];
@@ -444,18 +451,18 @@ export function resolveRouteAuth(
   const accepted: readonly AdminScope[] = ext.scope === undefined ? [] : typeof ext.scope === 'string' ? [ext.scope] : ext.scope;
   const grantedBy = jwt !== undefined && jwt.ok ? accepted.find((sc) => jwt.scopes.has(sc)) : undefined;
   if (jwt !== undefined && jwt.ok && grantedBy !== undefined) {
-    recordAdminAuth(req, 'success', null, mode ?? 'admin', { sub: jwt.sub });
-    return { mode: 'admin', sub: jwt.sub, grantedBy };
+    recordAdminAuth(req, 'success', null, mode ?? 'admin', { sub: jwt.sub, issuer: jwt.issuer });
+    return { mode: 'admin', sub: jwt.sub, issuer: jwt.issuer, grantedBy };
   }
   res.writeHead(401, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify({ error: 'unauthorized' }));
   if (jwt === undefined) {
     recordAdminAuth(req, 'failure', credentialReason(req), mode ?? 'admin');
   } else if (!jwt.ok) {
-    recordAdminAuth(req, 'failure', `oidc_${jwt.reason.toLowerCase()}`, mode ?? 'admin', { subClaimed: jwt.claimed });
+    recordAdminAuth(req, 'failure', `oidc_${jwt.reason.toLowerCase()}`, mode ?? 'admin', { subClaimed: jwt.claimed, issuer: jwt.issuer });
   } else {
     // Verified, so the caller is known: say who was refused, and why.
-    recordAdminAuth(req, 'failure', ext.scope === undefined ? 'route_unmapped' : 'scope_missing', mode ?? 'admin', { sub: jwt.sub });
+    recordAdminAuth(req, 'failure', ext.scope === undefined ? 'route_unmapped' : 'scope_missing', mode ?? 'admin', { sub: jwt.sub, issuer: jwt.issuer });
   }
   return null;
 }

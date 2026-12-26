@@ -50,7 +50,7 @@ describe('W-1514 H3: the first OIDC login claims no existing row', () => {
     expect(isObserver(db, 'spawner-web')).toBe(true);
     // The owner too, until an admin binds the row; then only the owner.
     expect(await authenticateJwt(db, await agentToken('spawner-web', 'owner-uuid'), auth)).toMatchObject({ ok: false, reason: 'OIDC_UNBOUND' });
-    setOidcSub(db, 'spawner-web', 'owner-uuid');
+    setOidcSub(db, 'spawner-web', ISS, 'owner-uuid');
     expect(await authenticateJwt(db, await agentToken('spawner-web', 'owner-uuid'), auth)).toMatchObject({ ok: true, agentId: 'spawner-web', created: false });
     expect(await authenticateJwt(db, await agentToken('spawner-web', 'attacker-uuid'), auth)).toMatchObject({ ok: false, reason: 'SUB_MISMATCH' });
     // The static token is MESH_STATIC_TOKENS' business, unchanged here.
