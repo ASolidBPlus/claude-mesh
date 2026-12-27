@@ -2525,18 +2525,11 @@ function ownAddresses(db: Database, agent: string, column: 'from_agent' | 'to_ag
   }
 }
 
-/**
- * What `agent` (a plain name, with all its aliases) sent and received, newest
- * first: ids only, the caller reads the rows it wants.
- *
- * A post is stored once for each subscriber. Of the agent's own posts only the
- * copy with the highest id counts, so that a post is there once and a page can
- * end anywhere. Copies are told by what they share: the moment and the text.
- *
- * Every arm walks one address on one index in the order asked for, and stops
- * at `limit`.
- */
-export function historyPage(db: Database, agent: string, o: HistoryOpts): { id: string; sent_at: number }[] {
+/** `<postId>/<…>`, the id of a keyed post's copy (R-766). */
+export const POST_COPY_ID_RE = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/.*$/s;
+
+/** What a history's rows `m` must meet, their order, and the values for it. */
+function historyFilter(o: HistoryOpts): [sql: string, params: SQLQueryBindings[]] {
   const clauses = ["m.kind NOT IN ('topic-subscribe', 'topic-unsubscribe')"];
   const params: SQLQueryBindings[] = [];
   const and = (sql: string, ...values: SQLQueryBindings[]) => { clauses.push(sql); params.push(...values); };
@@ -2549,21 +2542,41 @@ export function historyPage(db: Database, agent: string, o: HistoryOpts): { id: 
     and("((m.kind <> 'topic-publish' AND m.topic = ?) OR (m.kind = 'topic-publish' AND m.to_agent = ? AND m.topic = ?))",
       o.topic, o.topic.slice(0, colon + 1), o.topic.slice(colon + 1));
   }
-  const tail = `${clauses.join(' AND ')} ORDER BY m.sent_at DESC, m.id DESC LIMIT ?`;
+  return [`${clauses.join(' AND ')} ORDER BY m.sent_at DESC, m.id DESC LIMIT ?`, params];
+}
+
+/**
+ * What `agent` (a plain name, with all its aliases) sent and received, newest
+ * first: ids only, the caller reads the rows it wants.
+ *
+ * A post is stored once for each subscriber. Of the agent's own posts only the
+ * copy with the highest id counts, so that a post is there once and a page can
+ * end anywhere. Copies are told by what they share: the moment and the text.
+ *
+ * Every arm walks one address on one index in the order asked for, and stops
+ * at `limit`.
+ */
+export function historyPage(db: Database, agent: string, o: HistoryOpts): { id: string; sent_at: number }[] {
+  // The rest of a copy's id is made from the subscriber's name. Compared with a
+  // cursor of the sender's choosing it would come out bit by bit, so for what
+  // the agent sent, a cursor ends where the post's own id does.
+  const sentBefore = o.before && { ...o.before, id: o.before.id.replace(POST_COPY_ID_RE, '$1') };
+  const [sentTail, sentParams] = historyFilter({ ...o, before: sentBefore });
+  const [tail, params] = historyFilter(o);
   const sent = db.prepare(`
     SELECT m.id, m.sent_at FROM messages m INDEXED BY idx_messages_from_sent
     WHERE m.from_agent = ? AND (m.topic IS NULL OR NOT EXISTS (
       SELECT 1 FROM messages c INDEXED BY idx_messages_from_sent
       WHERE c.from_agent = m.from_agent AND c.sent_at = m.sent_at AND c.id > m.id
         AND c.kind = m.kind AND c.topic = m.topic AND c.content_type = m.content_type AND c.payload = m.payload
-    )) AND ${tail}`);
+    )) AND ${sentTail}`);
   // What the agent sent to itself (one alias to another) is in `sent` already.
   const received = db.prepare(`
     SELECT m.id, m.sent_at FROM messages m INDEXED BY idx_messages_to_sent
     WHERE m.to_agent = ? AND m.from_agent <> ? AND NOT (m.from_agent >= ? AND m.from_agent < ?) AND ${tail}`);
   type Key = { id: string; sent_at: number };
   return [
-    ...ownAddresses(db, agent, 'from_agent', 'idx_messages_from_sent').flatMap(a => sent.all(a, ...params, o.limit) as Key[]),
+    ...ownAddresses(db, agent, 'from_agent', 'idx_messages_from_sent').flatMap(a => sent.all(a, ...sentParams, o.limit) as Key[]),
     ...ownAddresses(db, agent, 'to_agent', 'idx_messages_to_sent').flatMap(a => received.all(a, agent, `${agent}+`, `${agent},`, ...params, o.limit) as Key[]),
   ].sort((a, b) => b.sent_at - a.sent_at || Buffer.compare(Buffer.from(b.id), Buffer.from(a.id))).slice(0, o.limit);
 }

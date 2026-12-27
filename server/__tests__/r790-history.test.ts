@@ -212,10 +212,14 @@ describe('R-790: guards', () => {
     const second = await get('fred', { limit: '1', cursor: body.next_cursor });
     expect(second.body.next_cursor).toEndWith(`:${msg_id}`);
     const said = JSON.stringify([body, second.body, pages, (await get('fred', { topic: 'news', limit: '1' })).body]);
-    for (const name of ['bob', 'carol', 'freddy']) {
-      expect(said).not.toContain(name);
-      expect(said).not.toContain(Bun.randomUUIDv5(name, key) as string);
-    }
+    for (const name of ['bob', 'carol', 'freddy']) expect(said).not.toContain(name);
+    const made = copies.flatMap(({ id }) => id.split('/').slice(1));
+    expect(made).toHaveLength(3);
+    for (const part of made) expect(said).not.toContain(part);
+    // Nor by a cursor of fred's own making, one character after the other.
+    const at = pages[1].sent_at;
+    const answers = await Promise.all(['', '/', '/0', '/4', '/8', '/c', '/g', '/~'].map(async end => JSON.stringify((await get('fred', { cursor: `${at}:${msg_id}${end}` })).body)));
+    expect(new Set(answers).size).toBe(1);
     // The subscriber sees its own copy, under the id it was delivered with.
     const bobs = (await get('bob')).body.messages;
     expect(bobs).toHaveLength(2);

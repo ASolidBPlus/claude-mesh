@@ -4,7 +4,7 @@
  * (agent-door.ts) both call these, so the two can't come to different answers.
  */
 import type { Database } from 'bun:sqlite';
-import { addressSet, cancelReminder, getAgentById, getMessage, getReminder, historyPage, identityOf, listAclPeers, listAgentReminders, listAgents, queryPairMessages, type HistoryOpts } from './db.ts';
+import { addressSet, cancelReminder, getAgentById, getMessage, getReminder, historyPage, identityOf, listAclPeers, listAgentReminders, listAgents, queryPairMessages, POST_COPY_ID_RE, type HistoryOpts } from './db.ts';
 import { parseDuration } from './duration.ts';
 import { cronValidate, cronNext, tzValidate, cronNextTz, isBareIso, bareIsoToUtc } from './cron.ts';
 
@@ -68,8 +68,6 @@ export function rosterFor(db: Database, caller: string) {
 /** A page ends early once its texts pass this, so that a hundred messages of
  *  1 MB don't hold up everybody else's while they are written out. */
 const MAX_PAGE_BYTES = 4 * 1_048_576;
-/** A keyed post's copies are `<postId>/<made from the subscriber's name>`. */
-const COPY_ID_RE = /^([0-9a-f-]{36})\/[0-9a-f-]{36}$/;
 
 /**
  * What the agent itself sent and received, newest first. Reading changes
@@ -101,7 +99,7 @@ export function ownHistory(db: Database, agentId: string, o: HistoryOpts & { wit
     bytes += Buffer.byteLength(m.payload);
     const ownPost = m.topic !== null && identityOf(m.from_agent) === agentId;
     messages.push({
-      id: ownPost ? COPY_ID_RE.exec(m.id)?.[1] ?? m.id : m.id,
+      id: ownPost ? m.id.replace(POST_COPY_ID_RE, '$1') : m.id,
       kind: m.kind === 'topic-publish' ? 'topic' : m.kind,
       from: m.from_agent, to: ownPost ? null : m.to_agent, topic: m.kind === 'topic-publish' ? `${m.to_agent}${m.topic}` : m.topic,
       text: m.payload, content_type: m.content_type, sent_at: m.sent_at,
