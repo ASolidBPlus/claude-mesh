@@ -4,7 +4,7 @@
  * (agent-door.ts) both call these, so the two can't come to different answers.
  */
 import type { Database } from 'bun:sqlite';
-import { cancelReminder, getReminder, listAclPeers, listAgentReminders, listAgents } from './db.ts';
+import { addressSet, cancelReminder, getMessage, getReminder, historyPage, identityOf, listAclPeers, listAgentReminders, listAgents, queryPairMessages, type HistoryOpts } from './db.ts';
 import { parseDuration } from './duration.ts';
 import { cronValidate, cronNext, tzValidate, cronNextTz, isBareIso, bareIsoToUtc } from './cron.ts';
 
@@ -63,4 +63,56 @@ export function rosterFor(db: Database, caller: string) {
     id: a.id, online: a.online === 1, last_seen: a.last_seen, last_alive: a.last_alive ?? null, last_responded: a.last_responded ?? null,
     status: a.status ?? null, status_detail: a.status_detail ?? null, status_at: a.status_at ?? null,
   }));
+}
+
+/** A page ends early once its texts pass this, so that a hundred messages of
+ *  1 MB don't hold up everybody else's while they are written out. */
+const MAX_PAGE_BYTES = 4 * 1_048_576;
+/** A keyed post's copies are `<postId>/<made from the subscriber's name>`. */
+const COPY_ID_RE = /^([0-9a-f-]{36})\/[0-9a-f-]{36}$/;
+
+/**
+ * What the agent itself sent and received, newest first. Reading changes
+ * nothing. A post of its own is one entry that doesn't say who got it: not in
+ * `to`, not by when, and not by its id, which whoever chose the key could try
+ * names against.
+ */
+export function ownHistory(db: Database, agentId: string, o: HistoryOpts & { with?: string | undefined }) {
+  const ask = { ...o, limit: o.limit + 1 };
+  let keys: { id: string; sent_at: number }[];
+  if (o.with === undefined) {
+    keys = historyPage(db, agentId, ask);
+  } else {
+    // "Up to and including" is the cursor just after that moment.
+    const end = o.until === undefined ? undefined : { sentAt: o.until + 1, id: '' };
+    const before = end !== undefined && (o.before === undefined || o.before.sentAt >= end.sentAt) ? end : o.before;
+    keys = queryPairMessages(db, addressSet(agentId, false), addressSet(o.with, true), { since: o.since, before, limit: ask.limit });
+  }
+  const messages = [];
+  let bytes = 0;
+  for (const { id } of keys.slice(0, o.limit)) {
+    if (bytes >= MAX_PAGE_BYTES) break;
+    const m = getMessage(db, id)!;
+    bytes += Buffer.byteLength(m.payload);
+    const ownPost = m.topic !== null && identityOf(m.from_agent) === agentId;
+    messages.push({
+      id: ownPost ? COPY_ID_RE.exec(m.id)?.[1] ?? m.id : m.id,
+      kind: m.kind === 'topic-publish' ? 'topic' : m.kind,
+      from: m.from_agent, to: ownPost ? null : m.to_agent, topic: m.kind === 'topic-publish' ? `${m.to_agent}${m.topic}` : m.topic,
+      text: m.payload, content_type: m.content_type, sent_at: m.sent_at,
+      delivered_at: ownPost ? null : m.delivered_at, acked_at: ownPost ? null : m.acked_at,
+    });
+  }
+  const last = messages.at(-1);
+  return { messages, next_cursor: last !== undefined && messages.length < keys.length ? `${last.sent_at}:${last.id}` : null };
+}
+
+/** The moment a `since` or `until` means: a time before `now`, or an ISO date
+ *  with or without a time, in UTC unless it says otherwise. Null if neither. */
+export function pastMoment(v: string, now: number): number | null {
+  const ago = parseDuration(v);
+  if (ago !== null) return now - ago;
+  if (!/^\d{4}-\d{2}-\d{2}/.test(v)) return null;
+  const at = Date.parse(isBareIso(v) ? `${v.replace(' ', 'T')}Z` : v);
+  return Number.isFinite(at) ? at : null;
 }

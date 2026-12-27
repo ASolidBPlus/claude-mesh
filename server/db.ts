@@ -678,12 +678,20 @@ export function openDb(path: string): Database {
   // idempotent. Built once, at the first boot after the upgrade, and that
   // build blocks boot for as long as it takes on a large table, so the boot
   // line reports the time.
-  const hasPairIndex = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_pair'").get() !== null;
-  if (!hasPairIndex) {
+  //
+  // R-790: the two behind historyPage. An agent's own rows, newest first,
+  // straight off the index: without them a quiet agent's history walks the
+  // whole table, and everybody's messages wait for it.
+  for (const [index, on] of [
+    ['idx_messages_pair', '(from_agent, to_agent, sent_at) WHERE topic IS NULL'],
+    ['idx_messages_from_sent', '(from_agent, sent_at, id)'],
+    ['idx_messages_to_sent', '(to_agent, sent_at, id)'],
+  ] as const) {
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(index) !== null) continue;
     const hadRows = db.prepare('SELECT 1 FROM messages LIMIT 1').get() !== null;
     const t0 = performance.now();
-    db.exec('CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(from_agent, to_agent, sent_at) WHERE topic IS NULL');
-    if (hadRows) console.log(JSON.stringify({ evt: 'db.index_built', index: 'idx_messages_pair', ms: Math.round(performance.now() - t0), at: Date.now() }));
+    db.exec(`CREATE INDEX IF NOT EXISTS ${index} ON messages${on}`);
+    if (hadRows) console.log(JSON.stringify({ evt: 'db.index_built', index, ms: Math.round(performance.now() - t0), at: Date.now() }));
   }
 
   // Sprint 12 migration: drop the deprecated `data` column (base64 blob in
@@ -2246,10 +2254,12 @@ export function markAcked(db: Database, id: string, recipient: string): void {
   db.prepare('UPDATE messages SET acked_at = ? WHERE id = ? AND to_agent = ? AND acked_at IS NULL').run(Date.now(), id, recipient);
 }
 
+/** The index is named (R-790): SQLite would take idx_messages_to_sent for the
+ *  order, and read the agent's whole mailbox at every login. */
 export function getPendingMessages(db: Database, agentId: string): Message[] {
   const now = Date.now();
   return db.prepare(`
-    SELECT * FROM messages
+    SELECT * FROM messages INDEXED BY idx_messages_to_agent
     WHERE to_agent = ?
       AND delivered_at IS NULL
       AND (expires_at IS NULL OR expires_at >= ?)
@@ -2263,7 +2273,7 @@ export function getPendingMessages(db: Database, agentId: string): Message[] {
 export function getUnackedDeliveredMessages(db: Database, agentId: string, deliveredSince: number): Message[] {
   const now = Date.now();
   return db.prepare(`
-    SELECT * FROM messages
+    SELECT * FROM messages INDEXED BY idx_messages_to_agent
     WHERE to_agent = ?
       AND delivered_at IS NOT NULL
       AND delivered_at >= ?
@@ -2323,14 +2333,17 @@ export function queryMessages(
   const clauses: string[] = [];
   const params: unknown[] = [];
 
+  // The `+` keeps SQLite off the indexes on these two columns (R-790): it would
+  // read and sort all of a busy agent's rows, where walking back from the
+  // newest finds a page at once.
   if (opts.agent) {
     if (opts.agentAliasesOf) {
       const lo = `${opts.agentAliasesOf}+`;
       const hi = `${opts.agentAliasesOf},`;
-      clauses.push('(from_agent = ? OR to_agent = ? OR (from_agent >= ? AND from_agent < ?) OR (to_agent >= ? AND to_agent < ?))');
+      clauses.push('(+from_agent = ? OR +to_agent = ? OR (+from_agent >= ? AND +from_agent < ?) OR (+to_agent >= ? AND +to_agent < ?))');
       params.push(opts.agent, opts.agent, lo, hi, lo, hi);
     } else {
-      clauses.push('(from_agent = ? OR to_agent = ?)');
+      clauses.push('(+from_agent = ? OR +to_agent = ?)');
       params.push(opts.agent, opts.agent);
     }
   }
@@ -2487,6 +2500,72 @@ export function addressSet(address: string, widen: boolean): { exact: string[]; 
   if (!widen && address.includes('+')) return { exact: [address], aliasesOf: null };
   const identity = identityOf(address);
   return { exact: [identity], aliasesOf: identity };
+}
+
+// ── R-790: an agent's own history ───────────────────────────────────────────
+
+export interface HistoryOpts {
+  topic?: string | undefined;
+  since?: number | undefined;
+  /** Up to and including this moment. */
+  until?: number | undefined;
+  before?: { sentAt: number; id: string } | undefined;
+  limit: number;
+}
+
+/** `agent` and each of its aliases that `column` holds. Hops from one to the
+ *  next on the index, so a full mailbox costs no more than an empty one. */
+function ownAddresses(db: Database, agent: string, column: 'from_agent' | 'to_agent', index: string): string[] {
+  const next = db.prepare(`SELECT ${column} AS a FROM messages INDEXED BY ${index} WHERE ${column} > ? AND ${column} < ? ORDER BY ${column} LIMIT 1`);
+  const out = [agent];
+  for (let at = `${agent}+`; ;) {
+    const row = next.get(at, `${agent},`) as { a: string } | null;
+    if (row === null) return out;
+    out.push(at = row.a);
+  }
+}
+
+/**
+ * What `agent` (a plain name, with all its aliases) sent and received, newest
+ * first: ids only, the caller reads the rows it wants.
+ *
+ * A post is stored once for each subscriber. Of the agent's own posts only the
+ * copy with the highest id counts, so that a post is there once and a page can
+ * end anywhere. Copies are told by what they share: the moment and the text.
+ *
+ * Every arm walks one address on one index in the order asked for, and stops
+ * at `limit`.
+ */
+export function historyPage(db: Database, agent: string, o: HistoryOpts): { id: string; sent_at: number }[] {
+  const clauses = ["m.kind NOT IN ('topic-subscribe', 'topic-unsubscribe')"];
+  const params: SQLQueryBindings[] = [];
+  const and = (sql: string, ...values: SQLQueryBindings[]) => { clauses.push(sql); params.push(...values); };
+  if (o.since !== undefined) and('m.sent_at >= ?', o.since);
+  if (o.until !== undefined) and('m.sent_at <= ?', o.until);
+  if (o.before !== undefined) and('m.sent_at <= ? AND (m.sent_at < ? OR m.id < ?)', o.before.sentAt, o.before.sentAt, o.before.id);
+  if (o.topic !== undefined) {
+    // A post to a peer mesh is stored under the topic's name over there.
+    const colon = o.topic.indexOf(':');
+    and("((m.kind <> 'topic-publish' AND m.topic = ?) OR (m.kind = 'topic-publish' AND m.to_agent = ? AND m.topic = ?))",
+      o.topic, o.topic.slice(0, colon + 1), o.topic.slice(colon + 1));
+  }
+  const tail = `${clauses.join(' AND ')} ORDER BY m.sent_at DESC, m.id DESC LIMIT ?`;
+  const sent = db.prepare(`
+    SELECT m.id, m.sent_at FROM messages m INDEXED BY idx_messages_from_sent
+    WHERE m.from_agent = ? AND (m.topic IS NULL OR NOT EXISTS (
+      SELECT 1 FROM messages c INDEXED BY idx_messages_from_sent
+      WHERE c.from_agent = m.from_agent AND c.sent_at = m.sent_at AND c.id > m.id
+        AND c.kind = m.kind AND c.topic = m.topic AND c.content_type = m.content_type AND c.payload = m.payload
+    )) AND ${tail}`);
+  // What the agent sent to itself (one alias to another) is in `sent` already.
+  const received = db.prepare(`
+    SELECT m.id, m.sent_at FROM messages m INDEXED BY idx_messages_to_sent
+    WHERE m.to_agent = ? AND m.from_agent <> ? AND NOT (m.from_agent >= ? AND m.from_agent < ?) AND ${tail}`);
+  type Key = { id: string; sent_at: number };
+  return [
+    ...ownAddresses(db, agent, 'from_agent', 'idx_messages_from_sent').flatMap(a => sent.all(a, ...params, o.limit) as Key[]),
+    ...ownAddresses(db, agent, 'to_agent', 'idx_messages_to_sent').flatMap(a => received.all(a, agent, `${agent}+`, `${agent},`, ...params, o.limit) as Key[]),
+  ].sort((a, b) => b.sent_at - a.sent_at || Buffer.compare(Buffer.from(b.id), Buffer.from(a.id))).slice(0, o.limit);
 }
 
 // Delivery TTL and retention are DIFFERENT lifecycles (#34):
