@@ -771,9 +771,10 @@ describe('F2b: end to end over two servers', () => {
   let border: ReturnType<typeof startBorder>;
 
   beforeEach(async () => {
-    bPort = 23500 + Math.floor(Date.now() % 400);
     bDb = openDb(':memory:');
-    bHandle = await startWsServer(bPort, bDb, 10_485_760, mkdtempSync(join(tmpdir(), 'mesh-f2b-')));
+    // A free port of the system's choosing: one picked here can be in use.
+    bHandle = await startWsServer(0, bDb, 10_485_760, mkdtempSync(join(tmpdir(), 'mesh-f2b-')));
+    bPort = bHandle.address().port;
     // B's side: an inbound peering for A, and a local recipient with an edge.
     registerAgent(bDb, { id: 'bob', token_hash: 'b'.repeat(64), hostname: 'h' });
     upsertPeer(bDb, {
@@ -1052,9 +1053,8 @@ describe('F2b (c): the frame-size option agrees with the enforced limit', () => 
     // What is left to pin here is that the option is not a different number:
     // on a runtime that honours it, 1.1 MB would refuse every file_send above
     // ~800 KB, and every heavily JSON-escaped 1 MiB message.
-    const port = 23900 + Math.floor(Date.now() % 90);
     const d = openDb(':memory:');
-    const h = await startWsServer(port, d, 10_485_760, mkdtempSync(join(tmpdir(), 'mesh-mp-')));
+    const h = await startWsServer(0, d, 10_485_760, mkdtempSync(join(tmpdir(), 'mesh-mp-')));
     try {
       expect((h.wss as unknown as { options: { maxPayload: number } }).options.maxPayload).toBe(postAuthFrameMax(10_485_760));
       expect(postAuthFrameMax(10_485_760)).toBeGreaterThan(4 * Math.ceil(10_485_760 / 3));   // a full base64 file fits
