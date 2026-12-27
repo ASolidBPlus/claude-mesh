@@ -6,6 +6,8 @@ import { startBorder, forwarders } from './border.ts';
 import { parsePlaintextPeerCidrs, applyPlaintextPeerCidrs, type PlaintextCidr } from './plaintext-peers.ts';
 import { loadTls, expiryWarning, type ServerTls } from './tls-config.ts';
 import { parseTokenAuthConfig, createOidcVerifiers, issuerRules, type TokenAuthConfig } from './oidc.ts';
+import { DEFAULT_HTTP_TTL_MS } from './agent-door.ts';
+import { MAX_TTL_MS } from './router.ts';
 import { startWsServer, WsServerHandle, PRE_AUTH_LIMITS, DEFAULT_REDELIVERY_WINDOW_MS } from './ws-server.ts';
 import { startMcpServer, McpServerHandle } from './mcp-server.ts';
 import { startHttpAdmin, HttpAdminHandle } from './http-admin.ts';
@@ -33,6 +35,8 @@ export interface Config {
   filesDir: string;
   reminderIntervalMs: number;
   presenceDebounceMs: number;
+  /** R-766: how long a message sent over HTTP waits when it doesn't say. */
+  httpTtlMs: number;
   mcpMode: boolean;
   retentionMs: number | null;
   plaintextPeerCidrs: PlaintextCidr[];
@@ -180,6 +184,17 @@ export function loadConfig(): Config {
     presenceDebounceMs = parsed;
   }
 
+  let httpTtlMs = DEFAULT_HTTP_TTL_MS;
+  const httpTtlStr = process.env.MESH_HTTP_TTL_MS;
+  if (httpTtlStr !== undefined) {
+    const parsed = parseInt(httpTtlStr, 10);
+    if (isNaN(parsed) || parsed < 1 || parsed > MAX_TTL_MS || String(parsed) !== httpTtlStr.trim()) {
+      process.stderr.write(`MESH_HTTP_TTL_MS must be an integer between 1 and ${MAX_TTL_MS}, got: ${httpTtlStr}\n`);
+      process.exit(1);
+    }
+    httpTtlMs = parsed;
+  }
+
   // MCP stdio mode: when running as an MCP server driven over the process's
   // stdin/stdout (set MESH_MCP_MODE=1), stdin EOF means the parent disconnected
   // and the server should shut down. As a standalone WS+HTTP daemon (the default,
@@ -291,7 +306,7 @@ export function loadConfig(): Config {
     metricsToken = metricsRaw;
   }
 
-  return { dbPath, wsPort, adminPort, wsTlsPort, adminTlsPort, adminToken, adminTokenPrev, cleanupIntervalMs, maxFileBytes, filesDir, reminderIntervalMs, presenceDebounceMs, mcpMode, retentionMs, plaintextPeerCidrs, trafficClasses, tls, tlsCa, metricsToken, preAuth, downloads, redeliveryWindowMs, tokenAuth: tokenAuthParse.config };
+  return { dbPath, wsPort, adminPort, wsTlsPort, adminTlsPort, adminToken, adminTokenPrev, cleanupIntervalMs, maxFileBytes, filesDir, reminderIntervalMs, presenceDebounceMs, httpTtlMs, mcpMode, retentionMs, plaintextPeerCidrs, trafficClasses, tls, tlsCa, metricsToken, preAuth, downloads, redeliveryWindowMs, tokenAuth: tokenAuthParse.config };
 }
 
 async function main() {
@@ -439,7 +454,7 @@ async function main() {
       if (warn !== null) console.error(JSON.stringify(warn));
     }
     wsHandle = await startWsServer(config.wsPort, db, config.maxFileBytes, config.filesDir, config.presenceDebounceMs, observerIndex, config.tls,
-      { preAuth: config.preAuth, redeliveryWindowMs: config.redeliveryWindowMs, tokenAuth, ...(config.wsTlsPort === null ? {} : { tlsPort: config.wsTlsPort }) });
+      { preAuth: config.preAuth, redeliveryWindowMs: config.redeliveryWindowMs, httpTtlMs: config.httpTtlMs, tokenAuth, ...(config.wsTlsPort === null ? {} : { tlsPort: config.wsTlsPort }) });
   } catch (err) {
     process.stderr.write(`Failed to start WebSocket server: ${err}\n`);
     process.exit(1);

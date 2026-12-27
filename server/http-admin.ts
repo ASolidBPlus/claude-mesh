@@ -184,14 +184,17 @@ export async function serveRoute(route: Route, ctx: AdminCtx, listener: 'admin' 
     // those say WHAT changed, from inside the handler where the object is
     // known. Neither reads the request body, which is where credentials
     // arrive.
-    if (req.method !== 'GET' && res.statusCode >= 200 && res.statusCode < 300) {
+    //
+    // R-766: not for an agent acting as itself on the agent port. A message
+    // isn't an admin mutation, and noteTokenRequest has logged the request.
+    if (ctx.auth.mode !== 'agent' && req.method !== 'GET' && res.statusCode >= 200 && res.statusCode < 300) {
       console.log(JSON.stringify({
         evt: 'admin.mutation',
         method: req.method, path: ctx.url.pathname, status: res.statusCode,
         // Path parameters only — object ids by construction. No query
         // string and no body.
         params: ctx.params,
-        actor: ctx.auth.mode,       // 'admin' | 'agent' | 'unauthenticated'
+        actor: ctx.auth.mode,       // 'admin' | 'unauthenticated'
         // R-406: who, when the admin used an access token; null otherwise.
         sub: ctx.auth.mode === 'admin' ? ctx.auth.sub ?? null : null,
         issuer: ctx.auth.mode === 'admin' ? ctx.auth.issuer ?? null : null,
