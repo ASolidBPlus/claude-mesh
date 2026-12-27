@@ -506,7 +506,7 @@ export const OPERATIONS: Operation[] = [
       + 'Say which mailbox: `main`, or one `tag`; neither or both is refused. While you listen to the main one you count as online. '
       + 'A mailbox has one listener, and the newest wins: starting this ends the one before, a socket too. '
       + 'Confirm what you got with `confirm`; what you don\'t confirm comes again when you next listen, for up to an hour after you first got it. '
-      + 'An `error` event (Error) means that it is over, so don\'t come back by yourself: `DISPLACED` (somebody else listens now), `TOKEN_ROTATED` or `AGENT_DELETED`. '
+      + 'An `error` event (Error) means that it is over, so don\'t come back by yourself: `DISPLACED` (somebody else listens now), `TOKEN_ROTATED`, `AGENT_DELETED` or `UNBOUND` (your name was given up or given to somebody else). '
       + 'Without one, come back with a fresh token and the last event\'s id in `Last-Event-ID`: the stream ends when your token does, when the mesh restarts, and in between when very much was waiting. '
       + 'A comment line comes every 25 seconds, so a minute of silence means that the connection is dead.',
     query: () => ({

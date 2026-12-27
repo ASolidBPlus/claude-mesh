@@ -32,11 +32,21 @@ const FLUSH_MS = 10_000;
 const EVENTS: Record<string, string> = { auth_ok: 'connected', deliver: 'message', file_deliver: 'file' };
 /** The errors that end a stream for good. An `error` event means exactly that
  *  to the reader, so no other error becomes one. */
-const FINAL = ['DISPLACED', 'TOKEN_ROTATED', 'AGENT_DELETED'];
+const FINAL = ['DISPLACED', 'TOKEN_ROTATED', 'AGENT_DELETED', 'UNBOUND'];
 
 /** Where a reader was: which listener it is, and the last thing it got. */
 export interface Resume { listener: string; id: string; last: { kind: 'message' | 'file'; id: string } | null }
-const EVENT_ID_RE = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?::([mf]):([\w.!~*'()%-]{1,1024}))?$/;
+/** The longest id an event can name, percent-encoded: it comes back in a header. */
+export const MAX_ENCODED_ID = 1024;
+const EVENT_ID_RE = new RegExp(`^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?::([mf]):([\\w.!~*'()%-]{1,${MAX_ENCODED_ID}}))?$`);
+
+/** A message's id as an event names it, or null when it is too long for that.
+ *  A direct send with such an id is refused (router.ts): a reader that can't
+ *  say how far it got would start over at the same messages again and again. */
+export function encodedId(id: string): string | null {
+  const out = encodeURIComponent(id.toWellFormed());
+  return out.length > MAX_ENCODED_ID ? null : out;
+}
 
 /** Read an event's id back from `Last-Event-ID`; null if it isn't one of ours. */
 export function readEventId(id: string): Resume | null {
@@ -50,12 +60,12 @@ export function readEventId(id: string): Resume | null {
 /**
  * An event's id: the listener, and the message or file. The sender of a message
  * may have chosen its id, so it is encoded: a line break in it would start an
- * event of the sender's making. One that is too long to come back in a header
- * gives no id, and the reader goes on naming the event before it.
+ * event of the sender's making. One that is too long (stored before such ids were
+ * refused) gives no id, and the reader goes on naming the event before it.
  */
 function eventId(listener: string, kind: 'm' | 'f', id: string): string | null {
-  const out = `${listener}:${kind}:${encodeURIComponent(id.toWellFormed())}`;
-  return EVENT_ID_RE.test(out) ? out : null;
+  const encoded = encodedId(id);
+  return encoded === null || encoded === '' ? null : `${listener}:${kind}:${encoded}`;
 }
 
 export class AgentStream {

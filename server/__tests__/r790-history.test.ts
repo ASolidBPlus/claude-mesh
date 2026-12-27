@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeEach, afterEach, afterAll } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import type * as net from 'net';
-import { aclGrant, deleteAgent, getMessage, getPendingMessages, getUnackedDeliveredMessages, insertMessage, markAcked, markDelivered, openDb, queryMessages, registerAgent, subscribe, getOrCreateTopic, DRAIN_OUTBOUND_SQL } from '../db.ts';
+import { aclGrant, deleteAgent, getMessage, getPendingMessages, countPendingFor, mailKeys, getUnackedDeliveredMessages, insertMessage, markAcked, markDelivered, openDb, queryMessages, registerAgent, subscribe, getOrCreateTopic, DRAIN_OUTBOUND_SQL } from '../db.ts';
 import { hashToken } from '../auth.ts';
 import { ownHistory, pastMoment } from '../agent-ops.ts';
 import { startWsServer, type WsServerHandle } from '../ws-server.ts';
@@ -248,6 +248,12 @@ describe('R-790: which index a query walks', () => {
   it('the queue of a login, and the border\'s, go by what is undelivered', () => {
     expect(plans(() => getPendingMessages(db, 'fred'))[0]).toContain('idx_messages_to_agent (to_agent=? AND delivered_at=?)');
     expect(plans(() => getUnackedDeliveredMessages(db, 'fred', 1))[0]).toContain('idx_messages_to_agent (to_agent=? AND delivered_at>?)');
+    // R-808: a login's count, and what a stream has to get.
+    expect(plans(() => countPendingFor(db, 'fred'))[0]).toContain('idx_messages_to_agent (to_agent=? AND delivered_at=?)');
+    for (const kind of ['message', 'file'] as const) {
+      expect(plans(() => mailKeys(db, kind, 'fred', null))[0]).toContain(`idx_${kind}s_to_agent (to_agent=? AND delivered_at=?)`);
+      expect(plans(() => mailKeys(db, kind, 'fred', 1))[0]).toContain(`idx_${kind}s_to_agent (to_agent=? AND delivered_at>?)`);
+    }
     expect(plans(() => db.prepare(DRAIN_OUTBOUND_SQL).all('p:', 'p;', 1, 1, 1))[0]).toContain('idx_messages_to_agent');
   });
 

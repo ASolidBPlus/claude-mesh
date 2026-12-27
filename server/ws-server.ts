@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite';
 import * as http from 'http';
 import * as https from 'https';
 import * as net from 'net';
-import { ALIAS_SUFFIX_RE, getAgentById, setOnline, clearAllOnline, getPeerByAlias, touchPeer, touchAgent, touchAlive, getPendingMessages, markAcked, listAclPeers, insertReminder, deliveredAt, isObserver, markTlsSeen, isTlsLatched, recordAgentConnection } from './db.ts';
+import { ALIAS_SUFFIX_RE, getAgentById, setOnline, clearAllOnline, getPeerByAlias, touchPeer, touchAgent, touchAlive, countPendingFor, markAcked, listAclPeers, insertReminder, deliveredAt, isObserver, markTlsSeen, isTlsLatched, recordAgentConnection } from './db.ts';
 import { validateToken } from './auth.ts';
 import { PEER_PROTOCOL_VERSION } from './wire-version.ts';  // #131: via the tiny module, never cross-package from here
 import { agentResponded, cancelOwnReminder, ownReminders, planReminder, rosterFor, setOwnStatus } from './agent-ops.ts';
@@ -565,8 +565,7 @@ function logIn(ctx: LoginCtx): void {
     if (isObserver(db, agentId)) recordCaller(state.srcIp, 'observer', scheme);
   } catch (_) { /* the report never breaks auth */ }
 
-  const pending = getPendingMessages(db, address);
-  const queued = pending.length;
+  const queued = countPendingFor(db, address);
 
   // Count pending files without delivering yet (for auth_ok payload)
   const now = Date.now();

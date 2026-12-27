@@ -21,7 +21,6 @@
 ../server/metrics.ts:TS2532:Object is possibly 'undefined'.
 ../server/metrics.ts:TS2532:Object is possibly 'undefined'.#2
 ../server/metrics.ts:TS2532:Object is possibly 'undefined'.#3
-../server/router.ts:TS6133:'getFile' is declared but its value is never read.
 ../server/ws-server.ts:TS6192:All imports in import declaration are unused.
 __tests__/file-grouping.test.ts:TS2769:No overload matches this call.
 __tests__/file-grouping.test.ts:TS2769:No overload matches this call.#2
