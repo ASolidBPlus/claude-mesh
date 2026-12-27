@@ -2278,6 +2278,14 @@ export function getPendingMessages(db: Database, agentId: string): Message[] {
   `).all(agentId, now) as Message[];
 }
 
+/** How many getPendingMessages would return, without reading them. */
+export function countPendingFor(db: Database, agentId: string): number {
+  return (db.prepare(`
+    SELECT COUNT(*) AS n FROM messages INDEXED BY idx_messages_to_agent
+    WHERE to_agent = ? AND delivered_at IS NULL AND (expires_at IS NULL OR expires_at >= ?)
+  `).get(agentId, Date.now()) as { n: number }).n;
+}
+
 /** R-335: rows already written to this agent's socket but never acked, still
  *  inside their TTL, and delivered at or after `deliveredSince` (the
  *  redelivery window). Only an ack-capable login asks for these. */
@@ -2957,13 +2965,20 @@ export function getPendingFiles(db: Database, address: string): FileRecord[] {
   `).all(address, Date.now()) as FileRecord[];
 }
 
-/** R-800: the files' getUnackedDeliveredMessages. */
-export function getUnackedDeliveredFiles(db: Database, address: string, deliveredSince: number): FileRecord[] {
+/**
+ * R-800: which messages or files a stream on `address` still has to get, without
+ * what is in them: those never delivered (`since` null), or those delivered at or
+ * after `since`, never confirmed. Both within their TTL.
+ *
+ * The index is named, as in getPendingMessages: SQLite must not take one that
+ * reads the whole mailbox.
+ */
+export function mailKeys(db: Database, kind: 'message' | 'file', address: string, since: number | null): { id: string; sent_at: number; delivered_at: number | null }[] {
   return db.prepare(`
-    SELECT ${FILE_COLUMNS} FROM files
-    WHERE to_agent = ? AND delivered_at >= ? AND acked_at IS NULL AND (expires_at IS NULL OR expires_at >= ?)
-    ORDER BY delivered_at ASC
-  `).all(address, deliveredSince, Date.now()) as FileRecord[];
+    SELECT id, sent_at, delivered_at FROM ${kind}s INDEXED BY idx_${kind}s_to_agent
+    WHERE to_agent = ? AND ${since === null ? 'delivered_at IS NULL' : 'delivered_at >= ? AND acked_at IS NULL'}
+      AND (expires_at IS NULL OR expires_at >= ?)
+  `).all(...(since === null ? [address, Date.now()] : [address, since, Date.now()])) as { id: string; sent_at: number; delivered_at: number | null }[];
 }
 
 /** R-800: when a message or file in `address`'s mailbox was first delivered;

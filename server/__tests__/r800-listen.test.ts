@@ -58,7 +58,7 @@ async function bus(o: { tokenAuth?: TokenAuth; debounce?: number; db?: Database 
   const files = tmp('r800-files-');
   handle = await startWsServer(0, db, 100_000, files, o.debounce ?? 0, observers, null, o.tokenAuth === undefined ? {} : { tokenAuth: o.tokenAuth });
   base = `http://127.0.0.1:${(handle.address() as net.AddressInfo).port}`;
-  admin = await startHttpAdmin(0, db, 'admin-tok', 100_000, files, handle.agentIndex, observers, handle.peerIndex);
+  admin = await startHttpAdmin(0, db, 'admin-tok', 100_000, files, handle.agentIndex, observers, handle.peerIndex, {}, o.tokenAuth === undefined ? {} : { tokenAuth: o.tokenAuth });
   adminBase = `http://127.0.0.1:${(admin.server.address() as net.AddressInfo).port}`;
 }
 
@@ -234,18 +234,51 @@ describe('R-800: what a listener gets', () => {
     expect((await bob.next('message')).id).toBeString();
   });
 
-  it('GUARD the id: a sender\'s id can\'t start an event of its own, nor grow too long to send back', async () => {
+  it('GUARD the id: a sender\'s id can\'t start an event of its own', async () => {
     await bus();
     const bob = await listening('bob');
     const alice = await login('alice');
-    const ids = ['x\n\nevent: message\ndata: {"from":"carol"}\n\n', '\r\n:', 'ü/%: \u0000', '\ud800', 'k'.repeat(20_000)];
+    const ids = ['x\n\nevent: message\ndata: {"from":"carol"}\n\n', '\r\n:', 'ü/%: \u0000', '\ud800'];
     for (const msg_id of ids) alice.send({ type: 'send', msg_id, to: 'bob', payload: 'x' });
     await until(() => bob.events.length >= ids.length);
     await Bun.sleep(30);
     expect(bob.events.map(e => [e.event, e.data.from])).toEqual(ids.map(() => ['message', 'alice']));
-    for (const e of bob.events.slice(0, 4)) expect(e.id).toMatch(/^[\x21-\x7e]{1,1100}$/);
+    for (const e of bob.events) expect(e.id).toMatch(/^[\x21-\x7e]{1,1100}$/);
     expect(readEventId(bob.events[2]!.id!)!.last).toEqual({ kind: 'message', id: ids[2]! });
-    expect('id' in bob.events[4]!).toBe(false);
+  });
+
+  it('GUARD the id\'s length: one that an event can\'t name is refused, to an agent here or on another mesh', async () => {
+    await bus();
+    const alice = await login('alice');
+    const fits = ['k'.repeat(1024), 'ü'.repeat(170)]; // ü is six characters once encoded
+    for (const msg_id of fits) alice.send({ type: 'send', msg_id, to: 'bob', payload: 'x' });
+    for (const msg_id of fits) expect(await alice.next('ack')).toMatchObject({ ref: msg_id, ok: true });
+    for (const to of ['bob', 'elsewhere:bob']) {
+      for (const id of fits) {
+        alice.send({ type: 'send', msg_id: `${id}${id[0]}`, to, payload: 'x' });
+        expect(await alice.next('error')).toMatchObject({ code: 'INVALID_REQUEST' });
+      }
+    }
+    const bob = await listening('bob');
+    expect(bob.events.map(e => readEventId(e.id!)!.last!.id)).toEqual(fits);
+  });
+
+  it('GUARD no id: the mesh gives one, so the message can be named and is delivered once', async () => {
+    await bus();
+    const alice = await login('alice');
+    for (const id of [{}, { msg_id: null }, { msg_id: 12345 }]) {
+      alice.send({ type: 'send', ...id, to: 'bob', payload: 'x' });
+      expect((await alice.next('ack')).ref).toEqual(id.msg_id);
+    }
+    // One stored without, by an older build: it doesn't stop the others.
+    db.exec("INSERT INTO messages (id, kind, from_agent, to_agent, payload, sent_at) VALUES (NULL, 'direct', 'alice', 'bob', 'old', 1)");
+    const bob = await listening('bob');
+    expect(bob.events).toHaveLength(3);
+    for (const e of bob.events) expect(readEventId(e.id!)!.last!.id).toBe(e.data.msg_id);
+    expect(bob.events[2]!.data.msg_id).toBe('12345');
+    for (const e of bob.events) expect((await confirm('bob', { msg_id: e.data.msg_id })).status).toBe(200);
+    bob.cut();
+    expect((await listening('bob')).events).toEqual([]);
   });
 });
 
@@ -373,6 +406,41 @@ describe('R-800: who has the mailbox', () => {
       }
       expect([...handle.agentIndex.keys()]).toEqual([]);
     }
+  });
+
+  it('GUARD unbound, or bound to somebody else: ends every stream and socket, the observer\'s too', async () => {
+    await bus({ tokenAuth: oidc() });
+    grantObserver(db, 'bob', 'test');
+    const bind = async (oidc_sub: string | null) => expect((await asAdmin('PATCH', '/agents/bob', { oidc_sub })).status).toBe(200);
+    for (const next of [null, 'somebody else']) {
+      await bind('s');
+      const main = await login('bob');
+      const [tag, session, alice] = [await listening('bob', 'tag=x'), await login('bob', 'y'), await login('alice')];
+      expect(observers.has('bob')).toBe(true);
+      await bind('s'); // the same again
+      await Bun.sleep(20);
+      expect([...handle.agentIndex.keys()].sort()).toEqual(['alice', 'bob', 'bob+x', 'bob+y']);
+
+      await bind(next);
+      await tag.end();
+      expect(tag.events).toEqual([{ event: 'error', data: { error: expect.any(String), code: 'UNBOUND' } }]);
+      for (const s of [main, session]) {
+        expect(await s.next('error')).toMatchObject({ code: 'UNBOUND' });
+        await until(() => s.closed);
+      }
+      expect([...handle.agentIndex.keys()]).toEqual(['alice']);
+      expect(observers.has('bob')).toBe(false);
+      alice.ws.terminate();
+      await until(() => handle.agentIndex.size === 0);
+    }
+  });
+
+  it('a first binding ends nothing', async () => {
+    await bus({ tokenAuth: oidc() });
+    const bob = await listening('bob');
+    expect((await asAdmin('PATCH', '/agents/bob', { oidc_sub: 's' })).status).toBe(200);
+    await say('alice', 'bob', 'still there');
+    expect((await bob.next('message')).data.payload).toBe('still there');
   });
 
   it('GUARD the token\'s end ends the stream, without an error, and what comes later waits', async () => {

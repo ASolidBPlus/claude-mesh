@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { WebSocket } from 'ws';
 import { writeFileSync } from 'fs';
 import { join } from 'path';
-import { AgentStream, type AgentLink } from './agent-stream.ts';
+import { AgentStream, MAX_ENCODED_ID, encodedId, type AgentLink } from './agent-stream.ts';
 import {
   getAgentById,
   aclCheck,
@@ -33,7 +33,7 @@ import {
   getFile,
   markFileDelivered,
   getPendingFiles,
-  getUnackedDeliveredFiles,
+  mailKeys,
   FileRecord,
   listCrossBorderObservers,
   LOCAL_ID_RE, principalKnown,
@@ -960,6 +960,14 @@ export function routeDirect(
     incError('MESSAGE_TOO_LARGE');
     return { ok: false, error_code: 'MESSAGE_TOO_LARGE', error_message: 'payload exceeds 1 MB limit' };
   }
+  // The sender chose this id, and the receiver's stream has to name it (R-808).
+  // Without one the row could never be marked delivered, and would come again on
+  // every stream; the ack still names what the sender sent.
+  frame = { ...frame, msg_id: String(frame.msg_id ?? crypto.randomUUID()) };
+  if (encodedId(frame.msg_id) === null) {
+    incError('INVALID_REQUEST');
+    return { ok: false, error_code: 'INVALID_REQUEST', error_message: `msg_id is too long: at most ${MAX_ENCODED_ID} characters once percent-encoded` };
+  }
 
   // 1b. REMOTE BRANCH (F2a, §5.3) — before the local recipient lookup.
   //
@@ -1223,16 +1231,21 @@ function deliverRow(db: Database, agentId: string, link: AgentLink, msg: Message
  * stays as it was, and the reader comes back for it.
  */
 export function drainStream(db: Database, address: string, stream: AgentStream, since: number): void {
-  const message = (msg: Message, again: boolean) => ({ delivered: msg.delivered_at, sent: msg.sent_at, go: () => deliverRow(db, address, stream, msg, again) });
-  const file = (f: FileRecord, again: boolean) => ({ delivered: f.delivered_at, sent: f.sent_at, go: () => announceFile(db, stream, f, again) });
-  const owed = [
-    ...getUnackedDeliveredMessages(db, address, since).map(m => message(m, true)),
-    ...getUnackedDeliveredFiles(db, address, since).map(f => file(f, true)),
-  ].sort((a, b) => a.delivered! - b.delivered!);
-  const fresh = [
-    ...getPendingMessages(db, address).map(m => message(m, false)),
-    ...getPendingFiles(db, address).map(f => file(f, false)),
-  ].sort((a, b) => a.sent - b.sent);
+  // Only the ids first. What waits may be hundreds of megabytes, and this runs
+  // again for each stream that takes a part of it.
+  const list = (from: number | null) => (['message', 'file'] as const).flatMap(kind => mailKeys(db, kind, address, from).map(key => ({
+    ...key,
+    go: () => {
+      // Null for a row stored without an id, before the mesh gave it one: it
+      // can't be found by it, and waits for its TTL.
+      const msg = kind === 'message' ? getMessage(db, key.id) : null;
+      const file = kind === 'file' ? getFile(db, key.id) : null;
+      if (msg !== null) deliverRow(db, address, stream, msg, from !== null);
+      if (file !== null) announceFile(db, stream, file, from !== null);
+    },
+  })));
+  const owed = list(since).sort((a, b) => a.delivered_at! - b.delivered_at!);
+  const fresh = list(null).sort((a, b) => a.sent_at - b.sent_at);
   for (const row of [...owed, ...fresh]) {
     if (stream.full) { stream.close(); return; }
     row.go();

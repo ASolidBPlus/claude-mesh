@@ -28,6 +28,23 @@ function aliasSessions(agentIndex: AdminCtx['agentIndex'], id: string) {
   return [...agentIndex].filter(([address]) => address.startsWith(prefix)).map(([, ws]) => ws);
 }
 
+/**
+ * End every live login of agent `id`, whichever way it came in: its socket or
+ * stream, its observer socket, and all its aliases' (R-377). Returns how many.
+ */
+function endLogins(ctx: AdminCtx, id: string, code: string, message: string): number {
+  const links = new Set([ctx.agentIndex.get(id), ctx.observerIndex.get(id), ...aliasSessions(ctx.agentIndex, id)].filter((s): s is NonNullable<typeof s> => s !== undefined));
+  for (const link of links) {
+    try { link.send(JSON.stringify({ type: 'error', code, message })); } catch { /* ignore */ }
+    try { link.close(1008, message); } catch { /* ignore */ }
+    // close() only STARTS the handshake: a client holding a stolen token can
+    // ignore it and keep sending until the 30 s close timeout. terminate()
+    // ends the socket now; the frame and code above are already written.
+    try { link.terminate(); } catch { /* ignore */ }
+  }
+  return links.size;
+}
+
 export async function handleAgentPost(ctx: AdminCtx): Promise<void> {
   const { req, res, db } = ctx;
   const raw = await readBody(req);
@@ -201,7 +218,7 @@ export function handleAgentTlsLatchDelete(ctx: AdminCtx): void {
  * the old token is refused from this instant, on WS and HTTP alike.
  */
 export function handleAgentRotate(ctx: AdminCtx): void {
-  const { res, db, params, agentIndex, observerIndex } = ctx;
+  const { res, db, params } = ctx;
   const id = params.id as string;
   const token = generateToken();
   if (!rotateAgentToken(db, id, hashToken(token))) {
@@ -209,17 +226,8 @@ export function handleAgentRotate(ctx: AdminCtx): void {
     res.end(JSON.stringify({ error: 'agent not found' }));
     return;
   }
-  // R-377: and every alias session, fred+*, which logged in with this token.
-  const sockets = new Set([agentIndex.get(id), observerIndex.get(id), ...aliasSessions(agentIndex, id)].filter((s): s is NonNullable<typeof s> => s !== undefined));
-  for (const sock of sockets) {
-    try { sock.send(JSON.stringify({ type: 'error', code: 'TOKEN_ROTATED', message: 'token rotated' })); } catch { /* ignore */ }
-    try { sock.close(1008, 'token rotated'); } catch { /* ignore */ }
-    // close() only STARTS the handshake: a client holding a stolen token can
-    // ignore it and keep sending until the 30 s close timeout. terminate()
-    // ends the socket now; the frame and code above are already written.
-    try { sock.terminate(); } catch { /* ignore */ }
-  }
-  console.log(JSON.stringify({ evt: 'agent.token_rotated', agent_id: id, closed_sockets: sockets.size, at: Date.now() }));
+  const closed = endLogins(ctx, id, 'TOKEN_ROTATED', 'token rotated');
+  console.log(JSON.stringify({ evt: 'agent.token_rotated', agent_id: id, closed_sockets: closed, at: Date.now() }));
   // A credential in the body: never cached by anything between here and the operator.
   res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify({ id, token }));
@@ -397,6 +405,7 @@ export async function handleAgentPatch(ctx: AdminCtx): Promise<void> {
   }
   const by = ctx.auth.mode === 'admin' ? { by_sub: ctx.auth.sub ?? null, by_issuer: ctx.auth.issuer ?? null } : { by_sub: null, by_issuer: null };
 
+  const before = oidcSub === null || issuer === null ? undefined : oidcSubsOf(db, id)[issuer];
   // The bind, the check and the other fields in one transaction: a refused
   // conditional bind changes nothing.
   const updated = db.transaction(() => {
@@ -416,9 +425,14 @@ export async function handleAgentPatch(ctx: AdminCtx): Promise<void> {
     return;
   }
   if (oidcSub !== null) {
+    // R-808: whoever held the name may be logged in with it still, and would get
+    // the next holder's messages until their token runs out. An access token
+    // isn't kept per login, so all of the agent's go; one whose credential is
+    // still good comes back. A first binding, or the same again, ends nothing.
+    const ended = before !== undefined && before !== oidcSub.value ? endLogins(ctx, id, 'UNBOUND', 'the name was unbound or bound to somebody else') : 0;
     console.log(JSON.stringify({
       evt: 'agent.oidc_sub_set', agent_id: id, oidc_sub: oidcSub.value, oidc_issuer: issuer,
-      ...(ifUnbound ? { if_unbound: true } : {}),
+      ...(ifUnbound ? { if_unbound: true } : {}), ...(ended > 0 ? { closed_sockets: ended } : {}),
       // Who did it: the admin's own `sub` when they used an access token.
       ...by,
       at: Date.now(),
