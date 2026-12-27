@@ -267,6 +267,23 @@ describe('R-800: online', () => {
     expect(alice.got).toEqual([]);
   });
 
+  it('opening the main stream is a sign of life; a tag, a comment line and a message are not', async () => {
+    await bus();
+    streamLimits.beatMs = 10;
+    const alive = () => getAgentById(db, 'bob')!.last_alive ?? null;
+    await listening('bob', 'tag=x');
+    expect(alive()).toBeNull();
+    const before = Date.now();
+    const bob = await listening('bob');
+    const first = alive()!;
+    expect(first).toBeGreaterThanOrEqual(before);
+    await say('alice', 'bob', 'x');
+    await until(() => bob.beats >= 3 && texts(bob).length === 1);
+    expect(alive()).toBe(first);
+    await listening('bob', undefined, { lastEventId: bob.connected.id! });
+    expect(alive()).toBeGreaterThan(first);
+  });
+
   it('coming back within the patience tells nobody anything', async () => {
     await bus({ debounce: 150 });
     const alice = await login('alice');

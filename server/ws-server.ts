@@ -507,7 +507,12 @@ function logIn(ctx: LoginCtx): void {
   // (`agentId`). Presence is the plain session's alone.
   const address = aliasSuffix === null ? agentId : `${agentId}+${aliasSuffix}`;
   const connectTime = Date.now();
-  if (aliasSuffix === null) setOnline(db, agentId, true);
+  if (aliasSuffix === null) {
+    setOnline(db, agentId, true);
+    // R-800: a listener sends no pings, so opening its stream is its proof of
+    // life. The comment lines aren't: those are the mesh's own.
+    if (stream) touchAlive(db, agentId);
+  }
 
   state.authed = true;
   state.agentId = address;

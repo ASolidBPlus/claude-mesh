@@ -349,7 +349,7 @@ export const OPERATIONS: Operation[] = [
     answer: {
       agents: list({
         id: str('The agent\'s name.'), online: { type: 'boolean', description: 'Whether it is logged in now.' },
-        last_seen: nullable('integer', `When the mesh last heard from it, in ${MS}.`), last_alive: nullable('integer', 'When its session last showed that it is running.'),
+        last_seen: nullable('integer', `When the mesh last heard from it, in ${MS}.`), last_alive: nullable('integer', 'When its session last showed that it is running. For one that uses `listen`, that is when it last connected.'),
         last_responded: nullable('integer', 'When it last finished answering.'), status: nullable('string', 'What it says it is doing.'),
         status_detail: nullable('string', 'More about that, in its own words.'), status_at: nullable('integer', 'When it said so.'),
       }),
