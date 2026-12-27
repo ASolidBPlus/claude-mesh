@@ -2288,6 +2288,18 @@ export function getMessage(db: Database, id: string): Message | null {
   return db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as Message | null;
 }
 
+/**
+ * R-766: one stored copy of a keyed topic post, or null. Its copies share the
+ * prefix `<postId>/`, which '0' (the next character) bounds, so this is a
+ * range read on the primary key. Only the sender's own rows count, or the
+ * topic's own (a row for a peer mesh, which no agent can write): a receiver
+ * knows the prefix from its copy and could use it for a message of its own.
+ */
+export function getPostCopy(db: Database, postId: string, from: string): Message | null {
+  return db.prepare("SELECT * FROM messages WHERE id > ? AND id < ? AND (from_agent = ? OR from_agent LIKE 'topic:%') LIMIT 1")
+    .get(`${postId}/`, `${postId}0`, from) as Message | null;
+}
+
 
 export function queryMessages(
   db: Database,

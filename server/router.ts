@@ -51,6 +51,10 @@ export type {
   FileSendFrame,
 };
 
+/** R-766: the stored id of one copy of a keyed post, by who gets it: an agent's
+ *  id, or `alias:` for the row that crosses to a peer mesh. */
+export type CopyId = (recipient: string) => string;
+
 export interface RouterResult {
   ok: boolean;
   msg_id?: string;
@@ -331,6 +335,9 @@ export function fanOutTopicLocal(
     viaTopicEdges?: true;
     /** R-377: see buildDeliverFrame's `alias`. */
     alias?: string | null;
+    /** R-766: a keyed post's stable id per copy. A copy already stored is
+     *  skipped, so a repeat reaches nobody twice. Absent = random ids. */
+    copyId?: CopyId;
   },
 ): void {
   // ONE LOOKUP for the poster's half of the topic shape; the subscriber's half
@@ -373,13 +380,12 @@ export function fanOutTopicLocal(
       incTopicFanout('filtered');
       continue;
     }
+    const msgId = m.copyId?.(subscriber_id) ?? crypto.randomUUID();
+    if (m.copyId !== undefined && getMessage(db, msgId) !== null) continue;
     // 'allowed', not 'delivered': this is where the ACL decision is made, and
     // the online/offline branch below has not run yet. mesh_messages_total is
     // the authority on delivery.
     incTopicFanout('allowed');
-
-    // 5b. Unique msg_id per subscriber copy
-    const msgId = crypto.randomUUID();
 
     // 5c. Online
     const recipientWs = agentIndex.get(subscriber_id);
@@ -477,6 +483,7 @@ export function enqueueOutboundTopicRows(
     content_type: string;
     sent_at: number;
     expires_at: number | null;
+    copyId?: CopyId;   // R-766: as in fanOutTopicLocal
   },
 ): { alias: string; id: string }[] {
   const written: { alias: string; id: string }[] = [];
@@ -488,7 +495,8 @@ export function enqueueOutboundTopicRows(
     const subs = listRemoteSubscribers(db, peering.alias, m.topic);
     if (!subs.some(id => aclCheck(db, `${TOPIC_PRINCIPAL_PREFIX}${m.topic}`, id))) continue;
 
-    const id = crypto.randomUUID();
+    const id = m.copyId?.(`${peering.alias}:`) ?? crypto.randomUUID();
+    if (m.copyId !== undefined && getMessage(db, id) !== null) continue;
     insertMessage(db, {
       id,
       kind: 'topic',
@@ -530,6 +538,7 @@ function fanOutHomeTopicPublish(
     content_type: m.content_type,
     sent_at: m.sent_at,
     expires_at: m.expires_at,
+    ...(m.copyId !== undefined ? { copyId: m.copyId } : {}),
   });
 }
 
@@ -1209,7 +1218,12 @@ export function routePublish(
   /** R-377: the alias session this DEFAULT send came from, shown beside
    *  `from` (the identity) on live delivery and on the tap. Null otherwise. */
   viaAlias: string | null = null,
+  /** R-766, the HTTP door only: a post with an Idempotency-Key. `repeat` says
+   *  its first copies are stored already: whatever is missing is still
+   *  delivered, but the post isn't counted or shown to observers again. */
+  keyed: { copyId: CopyId; repeat: boolean } | null = null,
 ): RouterResult {
+  const repeat = keyed?.repeat === true;
   // 1. Payload size check
   const payloadBytes = Buffer.byteLength(frame.payload, 'utf8');
   if (payloadBytes > 1_048_576) {
@@ -1247,6 +1261,9 @@ export function routePublish(
       return { ok: false, error_code: 'KIND_NOT_ALLOWED', error_message: `kind not permitted to ${alias}` };
     }
 
+    const postId = keyed?.copyId(`${alias}:`) ?? crypto.randomUUID();
+    if (keyed !== null && getMessage(db, postId) !== null) return { ok: true, msg_id: frame.msg_id };
+
     incSent({ kind: 'topic', from: from_agent, to: null, topic: frame.topic });
     incBytes('in', payloadBytes);
     observePayloadBytes(payloadBytes);
@@ -1254,7 +1271,6 @@ export function routePublish(
     const nowRemote = Date.now();
     const rawTtlPub = frame.ttl_ms === 0 ? 0 : (frame.ttl_ms ?? 300_000);
     const ttlPub = Math.min(rawTtlPub, MAX_TTL_MS);
-    const postId = crypto.randomUUID();
     insertMessage(db, {
       id: postId,
       kind: 'topic-publish',
@@ -1283,9 +1299,11 @@ export function routePublish(
     return { ok: true, msg_id: frame.msg_id };
   }
 
-  incSent({ kind: 'topic', from: from_agent, to: null, topic: frame.topic });
-  incBytes('in', payloadBytes);
-  observePayloadBytes(payloadBytes);
+  if (!repeat) {
+    incSent({ kind: 'topic', from: from_agent, to: null, topic: frame.topic });
+    incBytes('in', payloadBytes);
+    observePayloadBytes(payloadBytes);
+  }
 
   // 2. Ensure topic exists. A NEW name still has to be a permissible one.
   const publishNameRefusal = topicNameRefusal(db, frame.topic);
@@ -1326,6 +1344,7 @@ export function routePublish(
     ephemeral: ttl === 0,
     payloadBytes,
     alias: viaAlias,
+    ...(keyed !== null ? { copyId: keyed.copyId } : {}),
   });
 
   // One CROSS-BORDER tap per outbound row, beside the LOCAL_ONLY tap below.
@@ -1339,7 +1358,7 @@ export function routePublish(
       sent_at, size: payloadBytes, payload: frame.payload,
     }, crossBorderAudience(db, observerIndex));
   }
-  emitTap(observerIndex, {
+  if (!repeat) emitTap(observerIndex, {
     type: 'tap', msg_id: frame.msg_id, kind: 'topic',
     from: from_agent, identity: identityOf(from_agent), ...(viaAlias !== null ? { alias: viaAlias } : {}), to: null, topic: frame.topic, correlation_id: null,
     sent_at, size: payloadBytes, payload: frame.payload,

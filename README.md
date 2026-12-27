@@ -474,7 +474,25 @@ A second HTTP listener (admin port, default `7385`) handles administration. Ever
 
 **`GET /files/:id` on the agent port (R-267).** The same route is also served on the WS listener(s), plain and TLS, beside `/healthz` and `/peers/register`, so an agent that can reach only the agent port can fetch its files. On that port it takes the **agent token only**: the admin token gets the same `401` as no token, and the admin credential never has to cross the network to fetch a file. Scoping is identical (sender or recipient; anything else gets the same `404` as a missing file), a TLS-latched agent is refused on plaintext, and `agent.http` logs it with `listener: "ws"`. The SDK needs nothing: `fetchFile` derives `http(s)://<ws host:port>` when `httpUrl` / `MESH_HTTP_URL` is unset.
 
-**`GET /messages` on the agent port (R-318).** History is served on the same door with the same rules: **agent token only** (the admin token gets the same `401` as no token), the same handler and node scoping as the admin port (your own traffic; `agent=<another>` is `403`; `with=` works), the TLS latch, the `agent.http` line with `listener: "ws"`, and rate-limited refusal logs. A client that only reads its own history can set `MESH_HTTP_URL` to the agent port. `GET /files/:id` and `GET /messages` are the whole door: no other admin route or method answers on the agent port.
+**`GET /messages` on the agent port (R-318).** History is served on the same door with the same rules: **agent token only** (the admin token gets the same `401` as no token), the same handler and node scoping as the admin port (your own traffic; `agent=<another>` is `403`; `with=` works), the TLS latch, the `agent.http` line with `listener: "ws"`, and rate-limited refusal logs. A client that only reads its own history can set `MESH_HTTP_URL` to the agent port. No other admin route or method answers on the agent port.
+
+**The HTTP door for agents, `/v1` (R-766).** What an agent does on the mesh it can also do with one HTTP request to the agent port, plain or TLS, so its socket login is only needed for receiving. A request is not a login: it displaces no session, changes no presence and takes nothing from the queue. The sender is always the plain name of the agent whose token the request carries. Credentials are as for `GET /messages` on this port (agent token only, the TLS latch), and who may reach whom is decided by the same code as for the sockets. None of these routes is on the admin port.
+
+| Request | Does |
+|---|---|
+| `POST /v1/agents/{agent}/messages` | sends a message: `{ text, content_type?, ttl_ms? }` |
+| `POST /v1/topics/{topic}/messages` | posts to a topic: the same fields; `ttl_ms: 0` is allowed here only |
+| `GET /v1/agents` | lists the agents you can reach |
+| `GET /v1/subscriptions`, `PUT` and `DELETE /v1/subscriptions/{topic}` | your topics |
+| `POST /v1/reminders`, `GET /v1/reminders`, `DELETE /v1/reminders/{id}` | your reminders: `{ text, when, recurring?, tz? }` |
+| `POST /v1/agents/{agent}/files?name=…` | sends the body as a file; also `caption`, `content_type`, `ttl_ms` |
+| `GET /v1/files/{id}` | fetches a file you sent or were sent |
+| `GET /v1/openapi.json` | describes all of it (OpenAPI 3.1), made from the same table as the routes |
+
+- **Repeats:** sending, posting, reminding and sending a file take an `Idempotency-Key` header (16 to 255 characters; use a new random UUID for each request). The same key and the same request answer with the first result and `"repeat": true`, and nothing happens twice; the same key with a different request is a `409 IDEMPOTENCY_KEY_REUSED`. It holds for as long as the first one is stored: the retention window for messages and files that were delivered, and a day after it came for a one-time reminder. A post that nobody was subscribed to, or with `ttl_ms: 0`, is stored nowhere and isn't recognised.
+- **Errors** are `{ "error": "<what to do>", "code": "<stable code>" }`, with the sockets' codes.
+- **A message waits** `MESH_HTTP_TTL_MS` for an agent that is offline, unless `ttl_ms` says otherwise (at most 7 days).
+- **Names in a path** are percent-encoded. An old topic with a `/` in its name is reachable by a socket only.
 
 **Agents**
 - `POST /agents` `{ id, hostname, namespace? }` → `201` agent + `token` (raw, shown once). `namespace` is an optional string (identity label; null if omitted).
@@ -577,6 +595,7 @@ image defect fixed in #207: it builds, and it dies at startup with
 | `MESH_MAX_FILE_BYTES` | `10485760` | Max file size (10 MB) |
 | `MESH_CLEANUP_INTERVAL_MS` | `60000` | Cleanup tick interval (expiry accounting, retention sweep, file/reminder cleanup) |
 | `MESH_REMINDER_INTERVAL_MS` | `10000` | Reminder scheduler tick |
+| `MESH_HTTP_TTL_MS` | `3600000` | How long a message or file sent over the `/v1` HTTP door waits for a receiver that is offline, when the request doesn't say (1 to 604800000) |
 | `MESH_PRESENCE_DEBOUNCE_MS` | `12000` | Suppress presence flap on reconnect within this window (`0` = immediate) |
 | `MESH_MCP_MODE` | `0` | `1` = run as an MCP stdio server (stdin EOF shuts the server down). Default `0` runs as a standalone daemon that survives stdin being closed (e.g. `docker run -d`). |
 | `MESH_METRICS_IDENTITY_LABELS` | *(unset = off)* | `1` emits the **identity-bearing** metric labels: agent ids (`mesh_agent_up{agent}`, `mesh_messages_sent_total{from_agent}`, `mesh_messages_received_total{to_agent}`, `mesh_acl_denied_total{from_agent}`) and peer aliases (`mesh_peer_up{alias}`, `mesh_peer_relays_total{alias,…}`). Off by default because `/metrics` is **unauthenticated**: those labels enumerate the agent roster that `list_presence` ACL-filters, and the federation topology that peer aliases name. A label is the same information as an API response with no auth in front of it. Turning it on **is the operator's acceptance** that the admin port is genuinely internal-only. Default emits aggregates (`mesh_agent_up_count{state}`, `mesh_peer_up_count{state}`, and unlabelled totals) which stay alertable without naming anyone. `mesh_errors_total{error_code}` carries no identity and is unaffected. | **Break-glass:** attributing a flood needs identity labels temporarily, and **what the flag can and cannot attribute differs by class** — direct sends yes, topic fan-out not at all. The procedure and that table have ONE home: [`docs/FEDERATION.md`](docs/FEDERATION.md) §4 *Break-glass: attributing a flood*. Not restated here, deliberately — this row and that table drifted apart once already, and the copy an operator reads mid-incident is the one that went stale. Turning it on is a deploy action and a deliberate, time-boxed exposure: while set, `/metrics` hands the full registered roster to any unauthenticated reader — which is a property of THIS FLAG, so it stays here. |

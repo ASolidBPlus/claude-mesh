@@ -3,11 +3,11 @@ import { Database } from 'bun:sqlite';
 import * as http from 'http';
 import * as https from 'https';
 import * as net from 'net';
-import { ALIAS_SUFFIX_RE, getAgentById, setOnline, clearAllOnline, getPeerByAlias, touchPeer, touchAgent, touchAlive, touchResponded, getPendingMessages, markAcked, listAclPeers, insertReminder, listAgentReminders, getReminder, cancelReminder as dbCancelReminder, listAgents, isObserver, markTlsSeen, isTlsLatched, recordAgentConnection, setAgentStatus, clearAgentStatusIfSet, AGENT_STATUSES, type AgentStatus } from './db.ts';
+import { ALIAS_SUFFIX_RE, getAgentById, setOnline, clearAllOnline, getPeerByAlias, touchPeer, touchAgent, touchAlive, touchResponded, getPendingMessages, markAcked, listAclPeers, insertReminder, isObserver, markTlsSeen, isTlsLatched, recordAgentConnection, setAgentStatus, clearAgentStatusIfSet, AGENT_STATUSES, type AgentStatus } from './db.ts';
 import { validateToken } from './auth.ts';
 import { PEER_PROTOCOL_VERSION } from './wire-version.ts';  // #131: via the tiny module, never cross-package from here
-import { parseDuration } from './duration.ts';
-import { cronValidate, cronNext, tzValidate, cronNextTz, isBareIso, bareIsoToUtc } from './cron.ts';
+import { cancelOwnReminder, ownReminders, planReminder, rosterFor } from './agent-ops.ts';
+import { DEFAULT_HTTP_TTL_MS, UNAUTHORIZED_BODY, agentDoorRoutes } from './agent-door.ts';
 import {
   routeDirect, routeRelay, drainQueue, SendFrame,
   routePublish, routeSubscribe, routeUnsubscribe,
@@ -18,7 +18,7 @@ import { incMsgStatus, incReceived, incBytes } from './metrics.ts';
 import type { ServerTls } from './tls-config.ts';
 import { recordCaller, normaliseIp } from './connections.ts';
 import { PEER_REGISTER_ROUTE, FILE_ROUTE, MESSAGES_ROUTE, serveRoute, noteTokenRequest } from './http-admin.ts';
-import { routeLabel } from './admin-ctx.ts';
+import { routeLabel, type Route } from './admin-ctx.ts';
 import { STATIC_ONLY, authenticateAgentCredential, authenticateJwt, isOidcToken, subRefusal, type AgentAuthResult, type TokenAuth } from './token-auth.ts';
 
 /** F1a (§5.1): the only inbound peer protocol this mesh speaks. A version is a
@@ -972,103 +972,19 @@ function handleFileSend(ctx: FrameCtx): void {
 
 function handleRemind(ctx: FrameCtx): void {
   const { ws, state, db, frame } = ctx;
-  const text = frame.text;
-  const when = frame.when;
-  const recurring = frame.recurring === true;
   // ref-correlation: echo the REQUEST's msg_id on every reply when present.
   const reqMsgId = (typeof frame.msg_id === 'string' && frame.msg_id.length > 0) ? frame.msg_id : undefined;
   const refPart = reqMsgId ? { ref: reqMsgId } : {};
-
-  if (typeof text !== 'string' || text.length === 0) {
+  const now = Date.now();
+  const planned = planReminder(frame, now);
+  if (!planned.ok) {
     try {
-      ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'INVALID_WHEN', message: 'text is required' }));
+      ws.send(JSON.stringify({ type: 'error', ...refPart, code: planned.code, message: planned.message }));
     } catch (_) { /* ignore */ }
     return;
   }
-  if (Buffer.byteLength(text, 'utf8') > 4096) {
-    try {
-      ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'PAYLOAD_TOO_LARGE', message: 'text exceeds 4096 bytes' }));
-    } catch (_) { /* ignore */ }
-    return;
-  }
-  if (typeof when !== 'string' || when.length === 0) {
-    try {
-      ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'INVALID_WHEN', message: 'when is required' }));
-    } catch (_) { /* ignore */ }
-    return;
-  }
-
-  // Optional per-reminder IANA timezone. When present, cron fields and
-  // bare offset-less ISO one-shots are interpreted as wall-clock in tz.
-  const tzRaw = frame.tz;
-  if (tzRaw !== undefined) {
-    if (typeof tzRaw !== 'string' || !tzValidate(tzRaw)) {
-      try {
-        ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'INVALID_TZ', message: 'invalid IANA timezone' }));
-      } catch (_) { /* ignore */ }
-      return;
-    }
-  }
-  const tz = (typeof tzRaw === 'string') ? tzRaw : null;
-
-  let due_at: number;
-  let schedule: string | null;
-
-  if (recurring) {
-    if (!cronValidate(when)) {
-      try {
-        ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'INVALID_CRON', message: 'invalid cron expression' }));
-      } catch (_) { /* ignore */ }
-      return;
-    }
-    const next = tz !== null ? cronNextTz(when, Date.now(), tz) : cronNext(when, Date.now());
-    if (next === null) {
-      try {
-        ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'INVALID_CRON', message: 'no future occurrence found' }));
-      } catch (_) { /* ignore */ }
-      return;
-    }
-    due_at = next;
-    schedule = when;
-  } else {
-    const dur = parseDuration(when);
-    if (dur !== null) {
-      // Duration → absolute (tz is a no-op, still recorded).
-      due_at = Date.now() + dur;
-      schedule = null;
-    } else if (tz !== null && isBareIso(when)) {
-      // Bare offset-less ISO + tz → interpret as wall-clock in tz.
-      due_at = bareIsoToUtc(when, tz);
-      schedule = null;
-    } else {
-      const parsedTime = new Date(when).getTime();
-      if (Number.isFinite(parsedTime)) {
-        if (parsedTime <= Date.now()) {
-          try {
-            ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'INVALID_WHEN', message: 'due time is in the past' }));
-          } catch (_) { /* ignore */ }
-          return;
-        }
-        due_at = parsedTime;
-        schedule = null;
-      } else {
-        try {
-          ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'INVALID_WHEN', message: 'when must be a duration (e.g. "90s"), ISO datetime, or cron expression with recurring=true' }));
-        } catch (_) { /* ignore */ }
-        return;
-      }
-    }
-  }
-
-  const rem = insertReminder(db, {
-    id: crypto.randomUUID(),
-    agent_id: state.agentId!,
-    due_at,
-    schedule,
-    payload: text,
-    created_at: Date.now(),
-    tz,
-  });
+  const { text, due_at, schedule, tz } = planned.plan;
+  const rem = insertReminder(db, { id: crypto.randomUUID(), agent_id: state.agentId!, due_at, schedule, payload: text, created_at: now, tz });
   try {
     ws.send(JSON.stringify({ type: 'ack', ...refPart, ok: true, reminder_id: rem.id, due_at: rem.due_at }));
   } catch (_) { /* ignore */ }
@@ -1076,18 +992,7 @@ function handleRemind(ctx: FrameCtx): void {
 
 function handleListReminders(ctx: FrameCtx): void {
   const { ws, state, db, frame } = ctx;
-  const reminders = listAgentReminders(db, state.agentId!);
-  const resp: { type: string; ref?: string; reminders: unknown[] } = {
-    type: 'reminders_list',
-    reminders: reminders.map(r => ({
-      id: r.id,
-      due_at: r.due_at,
-      schedule: r.schedule,
-      payload: r.payload,
-      created_at: r.created_at,
-      last_fired_at: r.last_fired_at,
-    })),
-  };
+  const resp: { type: string; ref?: string; reminders: unknown[] } = { type: 'reminders_list', reminders: ownReminders(db, state.agentId!) };
   if (typeof frame.msg_id === 'string' && frame.msg_id.length > 0) resp.ref = frame.msg_id;
   try {
     ws.send(JSON.stringify(resp));
@@ -1100,23 +1005,10 @@ function handleCancelReminder(ctx: FrameCtx): void {
   // ref-correlation: echo the REQUEST's msg_id when present.
   const reqMsgId = (typeof frame.msg_id === 'string' && frame.msg_id.length > 0) ? frame.msg_id : undefined;
   const refPart = reqMsgId ? { ref: reqMsgId } : {};
-  if (typeof id !== 'string' || id.length === 0) {
+  const refusal = cancelOwnReminder(db, state.agentId!, id);
+  if (refusal !== null) {
     try {
-      ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'REMINDER_NOT_FOUND', message: 'reminder not found' }));
-    } catch (_) { /* ignore */ }
-    return;
-  }
-  const rem = getReminder(db, id);
-  if (rem === null || rem.agent_id !== state.agentId!) {
-    try {
-      ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'REMINDER_NOT_FOUND', message: 'reminder not found' }));
-    } catch (_) { /* ignore */ }
-    return;
-  }
-  const cancelled = dbCancelReminder(db, id);
-  if (!cancelled) {
-    try {
-      ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'REMINDER_NOT_FOUND', message: 'reminder not found or already cancelled' }));
+      ws.send(JSON.stringify({ type: 'error', ...refPart, code: 'REMINDER_NOT_FOUND', message: refusal }));
     } catch (_) { /* ignore */ }
     return;
   }
@@ -1130,17 +1022,7 @@ function handleListPresence(ctx: FrameCtx): void {
   // Self-authed: post-auth dispatch only runs after authed===true, so
   // state.agentId is non-null here (the first-frame gate rejects an
   // unauthed list_presence with AUTH_REQUIRED + close 1008).
-  const caller = state.agentId!;
-  const all = listAgents(db);
-  // ACL-filtered roster: agents the caller is ACL-related to, plus self.
-  // #11: one ACL query for the whole roster rather than one per agent.
-  const peers = listAclPeers(db, caller);
-  const result = all
-    .filter(a => a.id === caller || peers.has(a.id))
-    .map(a => ({
-      id: a.id, online: a.online === 1, last_seen: a.last_seen, last_alive: a.last_alive ?? null, last_responded: a.last_responded ?? null,
-      status: a.status ?? null, status_detail: a.status_detail ?? null, status_at: a.status_at ?? null,
-    }));
+  const result = rosterFor(db, state.agentId!);
   const resp: { type: string; ref?: string; agents: typeof result } = { type: 'presence_list', agents: result };
   if (typeof frame.msg_id === 'string' && frame.msg_id.length > 0) resp.ref = frame.msg_id;
   try {
@@ -1237,10 +1119,12 @@ export function startWsServer(
   // `port` is the PLAINTEXT listener (or 'off') and `tlsPort` serves TLS with
   // the same certificate. server.ts enforces the pairing rules; this function
   // trusts them and refuses only what it cannot serve.
-  opts: { tlsPort?: number; preAuth?: { global: number; perIp: number }; redeliveryWindowMs?: number; tokenAuth?: TokenAuth } = {},
+  opts: { tlsPort?: number; preAuth?: { global: number; perIp: number }; redeliveryWindowMs?: number; tokenAuth?: TokenAuth; httpTtlMs?: number } = {},
 ): Promise<WsServerHandle> {
   // R-406: how agent credentials are checked; today's static tokens unless told otherwise.
   const tokenAuth = opts.tokenAuth ?? STATIC_ONLY;
+  // R-766: the routes under /v1, on this listener only.
+  const v1Routes = agentDoorRoutes({ ttlMs: opts.httpTtlMs ?? DEFAULT_HTTP_TTL_MS, maxFileBytes });
   return new Promise((resolve, reject) => {
     // #87: reconcile the durable `online` flag with reality BEFORE binding the
     // listener. Nothing can be connected yet — agentIndex is created empty a
@@ -1281,7 +1165,7 @@ export function startWsServer(
     const FILE_REFUSAL_LOG_MS = 60_000;
     const FILE_REFUSAL_KEYS_MAX = 1024;
     const fileRefusals = new Map<string, { last: number; suppressed: number }>();
-    const logFileRefusal = (req: http.IncomingMessage, refused: string, tls: boolean, route: typeof FILE_ROUTE): void => {
+    const logFileRefusal = (req: http.IncomingMessage, refused: string, tls: boolean, route: Route): void => {
       const ip = normaliseIp(req.socket.remoteAddress) ?? 'unknown';
       const now = Date.now();
       const seen = fileRefusals.get(ip);
@@ -1356,17 +1240,20 @@ export function startWsServer(
       //
       // R-318 — MESSAGE HISTORY through the same door and the same rules, so a
       // chat stack can read `GET /messages` here instead of on the admin port.
-      // GET only, and these two routes are the whole door (AGENT_DOOR_ROUTES):
-      // nothing else from the admin table answers here.
+      // GET only, and nothing else from the admin table answers here.
+      //
+      // R-766 — THE /v1 ROUTES (agent-door.ts), for what an agent does by HTTP
+      // instead of by a socket. Same credential rules; the body is still unread
+      // when the token is checked.
       const url = new URL(req.url ?? '/', 'http://localhost');
-      for (const route of AGENT_DOOR_ROUTES) {
+      for (const route of [...AGENT_DOOR_ROUTES, ...v1Routes]) {
         if (req.method !== route.method) continue;
         const params = route.match(url.pathname);
         if (params !== null) {
           const tls = scheme === 'wss';
           const unauthorized = (): void => {
             res.writeHead(401, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'unauthorized' }));
+            res.end(JSON.stringify(v1Routes.includes(route) ? UNAUTHORIZED_BODY : { error: 'unauthorized' }));
           };
           const header = req.headers['authorization'];
           if (typeof header !== 'string' || !header.startsWith('Bearer ')) {
