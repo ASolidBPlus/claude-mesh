@@ -161,6 +161,8 @@ interface Call {
   target: string;
   query: Values;
   body: Values;
+  /** The file, for an operation whose body is one. */
+  bytes: Buffer;
   config: DoorConfig;
 }
 interface Operation {
@@ -179,7 +181,8 @@ interface Operation {
   /** The answer's fields as JSON Schema, or 'file' for the bytes. */
   answer: 'file' | Record<string, unknown>;
   codes: string[];
-  /** The answer's JSON, or null when the handler has written it. */
+  /** The answer's JSON, or null when the handler has written it. One that takes
+   *  a body acts before it first waits: the token was checked just before. */
   run: (c: Call) => Promise<Record<string, unknown> | null> | Record<string, unknown>;
 }
 
@@ -376,11 +379,11 @@ export const OPERATIONS: Operation[] = [
     }),
     answer: { ok: OK, file_id: str('The file\'s id; `file-get` takes it.'), repeat: REPEAT },
     codes: ['AGENT_NOT_FOUND', 'ACL_DENIED', 'IDEMPOTENCY_KEY_REUSED', 'FILE_TOO_LARGE', 'CAPTION_TOO_LARGE'],
-    run: async (c) => {
+    run: (c) => {
       const { db, agentIndex, observerIndex, filesDir } = c.ctx;
       const max = c.config.maxFileBytes;
       const key = keyedId(c.ctx.req, c.sender);
-      const bytes = await readBytes(c.ctx.req, max, 'FILE_TOO_LARGE', `file exceeds ${max} byte limit`);
+      const { bytes } = c;
       const filename = c.query.name as string;
       const caption = c.query.caption as string | undefined;
       const content_type = (c.query.content_type ?? 'application/octet-stream') as string;
@@ -450,7 +453,11 @@ async function serve(op: Operation, ctx: AdminCtx, config: DoorConfig): Promise<
     const target = name === undefined ? '' : decodeTarget(ctx.params.target ?? '', name);
     const query = readQuery(op.query?.(config) ?? {}, url);
     const body = typeof op.body === 'function' ? check(op.body(config), await readJson(req), 'field') : {};
-    const answer = await op.run({ ctx, sender: ctx.auth.agentId, target, query, body, config });
+    const max = config.maxFileBytes;
+    const bytes = op.body === 'file' ? await readBytes(req, max, 'FILE_TOO_LARGE', `file exceeds ${max} byte limit`) : Buffer.alloc(0);
+    // The body may have taken minutes. From here to the act, nothing waits.
+    if (op.body !== undefined && ctx.tokenStillValid?.() !== true) throw new Refusal(UNAUTHORIZED_BODY.code, UNAUTHORIZED_BODY.error);
+    const answer = await op.run({ ctx, sender: ctx.auth.agentId, target, query, body, bytes, config });
     if (answer !== null) answerJson(res, 200, answer);
   } catch (err) {
     if (res.headersSent || res.destroyed) { res.destroy(); return; }

@@ -19,7 +19,7 @@ import type { ServerTls } from './tls-config.ts';
 import { recordCaller, normaliseIp } from './connections.ts';
 import { PEER_REGISTER_ROUTE, FILE_ROUTE, MESSAGES_ROUTE, serveRoute, noteTokenRequest } from './http-admin.ts';
 import { routeLabel, type Route } from './admin-ctx.ts';
-import { STATIC_ONLY, authenticateAgentCredential, authenticateJwt, isOidcToken, subRefusal, type AgentAuthResult, type TokenAuth } from './token-auth.ts';
+import { STATIC_ONLY, authenticateAgentCredential, authenticateJwt, isOidcToken, stillSameAgent, subRefusal, type AgentAuthResult, type TokenAuth } from './token-auth.ts';
 
 /** F1a (§5.1): the only inbound peer protocol this mesh speaks. A version is a
  *  property of a LIVE CONNECTION, never of a stored row (D7) — which is why it
@@ -1264,7 +1264,8 @@ export function startWsServer(
           // R-406: a static token or an OIDC access token, the same rules as
           // WS auth (token-auth.ts). Verification is async; the answer waits.
           void (async () => {
-            const who = await authenticateAgentCredential(db, header.slice('Bearer '.length), tokenAuth);
+            const token = header.slice('Bearer '.length);
+            const who = await authenticateAgentCredential(db, token, tokenAuth);
             if (!who.ok) {
               logFileRefusal(req, who.reason === 'UNKNOWN_TOKEN' ? 'bad_token' : `${who.reason.toLowerCase()}`, tls, route);
               unauthorized();
@@ -1282,7 +1283,7 @@ export function startWsServer(
             noteTokenRequest(db, req, auth, routeLabel(req.method, route), tls, 'ws');
             await serveRoute(route, {
               req, res, db, url, params, agentIndex, observerIndex, peerIndex,
-              forwarders: {}, maxFileBytes, filesDir, auth, oidcIssuers: tokenAuth.oidc?.issuers ?? [],
+              forwarders: {}, maxFileBytes, filesDir, auth, tokenStillValid: () => stillSameAgent(db, token, who), oidcIssuers: tokenAuth.oidc?.issuers ?? [],
             }, 'ws');
           })();
           return;

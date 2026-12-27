@@ -319,6 +319,9 @@ export interface AdminCtx {
   // routes it is 'admin' or the specific agent. Handlers that don't scope by
   // caller ignore it.
   auth: AuthResult;
+  /** R-768: whether the token this request came with still stands for the same
+   *  agent, asked again once a body is in. Set on the /v1 routes (ws-server.ts). */
+  tokenStillValid?: () => boolean;
   /** R-723: the configured issuers, the primary first; empty when OIDC is off. */
   oidcIssuers: readonly string[];
   /** R-65 M6: every listener the bus runs, for GET /connections. Absent on a

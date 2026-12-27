@@ -21,7 +21,7 @@
 import type { Database } from 'bun:sqlite';
 import { generateToken, hashToken } from './auth.ts';
 import { RESERVED_ALIAS, agentIdRefusal, oidcSubState, setOidcSub, getAgentByToken, getLivePeerKeyForAlias, getPeerByAlias, registerAgent } from './db.ts';
-import { looksLikeJwt, type OidcRefusal, type OidcVerifier } from './oidc.ts';
+import { OIDC_CLOCK_SKEW_S, looksLikeJwt, type OidcRefusal, type OidcVerifier } from './oidc.ts';
 
 export interface TokenAuth {
   oidc: OidcVerifier | null;
@@ -32,7 +32,7 @@ export interface TokenAuth {
 export const STATIC_ONLY: TokenAuth = { oidc: null, staticTokens: true };
 
 export type AgentAuthResult =
-  | { ok: true; agentId: string; via: 'static' | 'oidc'; exp: number | null; created: boolean; /** Who signed the token; null for a static one. */ issuer: string | null }
+  | { ok: true; agentId: string; via: 'static' | 'oidc'; exp: number | null; created: boolean; /** Who signed the token; null for a static one. */ issuer: string | null; /** Who the token is for at that issuer; null for a static one. */ sub: string | null }
   | { ok: false; reason: OidcRefusal | 'OIDC_OFF' | 'STATIC_TOKENS_OFF' | 'UNKNOWN_TOKEN' | 'IDENTITY_UNAVAILABLE' | 'SUB_MISMATCH' | 'OIDC_UNBOUND'; claimed: string | null; issuer?: string | null };
 
 export const isOidcToken = (token: string) => looksLikeJwt(token);
@@ -49,7 +49,7 @@ export async function authenticateJwt(db: Database, token: string, auth: TokenAu
   const binding = subRefusal(db, v.identity, v.issuer, v.sub);
   if (binding !== 'missing') {
     if (binding !== null) return no(binding);
-    return { ok: true, agentId: v.identity, via: 'oidc', exp: v.exp, created: false, issuer: v.issuer };
+    return { ok: true, agentId: v.identity, via: 'oidc', exp: v.exp, created: false, issuer: v.issuer, sub: v.sub };
   }
   // R-723: a free name can't be taken through an issuer that isn't meant to bring in new agents.
   if (!v.autoCreate) return no('OIDC_UNBOUND');
@@ -65,7 +65,7 @@ export async function authenticateJwt(db: Database, token: string, auth: TokenAu
     setOidcSub(db, v.identity, v.issuer, v.sub);
   })();
   console.log(JSON.stringify({ evt: 'agent.registered', agent_id: v.identity, via: 'oidc', issuer: v.issuer, at: Date.now() }));
-  return { ok: true, agentId: v.identity, via: 'oidc', exp: v.exp, created: true, issuer: v.issuer };
+  return { ok: true, agentId: v.identity, via: 'oidc', exp: v.exp, created: true, issuer: v.issuer, sub: v.sub };
 }
 
 /**
@@ -82,5 +82,21 @@ export async function authenticateAgentCredential(db: Database, token: string, a
   if (isOidcToken(token)) return authenticateJwt(db, token, auth);
   if (!auth.staticTokens) return { ok: false, reason: 'STATIC_TOKENS_OFF', claimed: null };
   const agent = getAgentByToken(db, token);
-  return agent === null ? { ok: false, reason: 'UNKNOWN_TOKEN', claimed: null } : { ok: true, agentId: agent.id, via: 'static', exp: null, created: false, issuer: null };
+  return agent === null ? { ok: false, reason: 'UNKNOWN_TOKEN', claimed: null } : { ok: true, agentId: agent.id, via: 'static', exp: null, created: false, issuer: null, sub: null };
+}
+
+/**
+ * R-768: does a credential accepted a while ago still stand for the same agent?
+ * An HTTP request is let in on its headers, but its body can take minutes, and
+ * the agent may be removed or its token replaced meanwhile. A row that only has
+ * the same name doesn't count.
+ *
+ * Synchronous on purpose: the caller acts in the same breath, so nothing can
+ * change in between. An access token's signature isn't checked again, since that
+ * can't have changed.
+ */
+export function stillSameAgent(db: Database, token: string, who: Extract<AgentAuthResult, { ok: true }>): boolean {
+  if (who.issuer === null || who.sub === null) return getAgentByToken(db, token)?.id === who.agentId;
+  if (who.exp !== null && Date.now() >= (who.exp + OIDC_CLOCK_SKEW_S) * 1000) return false;
+  return subRefusal(db, who.agentId, who.issuer, who.sub) === null;
 }

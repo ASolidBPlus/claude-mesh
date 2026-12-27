@@ -3,10 +3,13 @@ import { readdirSync } from 'fs';
 import * as net from 'net';
 import { Database } from 'bun:sqlite';
 import { WebSocket } from 'ws';
-import { openDb, registerAgent, aclGrant, grantObserver, insertOutboundPeer, markTlsSeen, getReminder, getAgentById } from '../db.ts';
+import { openDb, registerAgent, aclGrant, grantObserver, insertOutboundPeer, markTlsSeen, getReminder, getAgentById, deleteAgent, setOidcSub } from '../db.ts';
 import { hashToken } from '../auth.ts';
 import { startWsServer, type WsServerHandle } from '../ws-server.ts';
 import { OPERATIONS, agentDoorRoutes, openApiDocument } from '../agent-door.ts';
+import { createOidcVerifier } from '../oidc.ts';
+import { stillSameAgent, type TokenAuth } from '../token-auth.ts';
+import { accessToken, makeCa, makeKey, startIssuer } from './helpers/test-issuer.ts';
 import { tempDirs } from './helpers/temp-dirs.ts';
 
 // R-766 — the HTTP door for agents. Each operation runs against a real server,
@@ -37,14 +40,14 @@ afterEach(async () => {
 });
 
 /** alice may write to bob and carol, and bob to alice. dave is out of reach. */
-async function bus(): Promise<void> {
+async function bus(tokenAuth?: TokenAuth): Promise<void> {
   db = openDb(':memory:');
   for (const id of ['alice', 'bob', 'carol', 'dave']) registerAgent(db, { id, token_hash: hashToken(`${id}-tok`), hostname: 'h' });
   for (const [from, to] of [['alice', 'bob'], ['alice', 'carol'], ['bob', 'alice']]) aclGrant(db, from!, to!, 'test');
   filesDir = tmp('r766-files-');
   lines = [];
   console.log = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
-  handle = await startWsServer(0, db, MAX_FILE, filesDir);
+  handle = await startWsServer(0, db, MAX_FILE, filesDir, 0, new Map(), null, tokenAuth === undefined ? {} : { tokenAuth });
   base = `http://127.0.0.1:${(handle.address() as net.AddressInfo).port}`;
 }
 
@@ -259,6 +262,73 @@ describe('R-766: guards', () => {
     await bus();
     const { answer } = rawRequest('POST /v1/agents/bob/messages HTTP/1.1\nHost: x\nAuthorization: Bearer wrong\nContent-Length: 5000\n\n{"text":');
     await until(() => answer().includes('401'));
+  });
+
+  // R-768: let in on its headers, a request may take minutes to send its body.
+  const unfinished = [
+    ['POST /v1/agents/bob/messages', '{"text":"x"}'], ['POST /v1/topics/news/messages', '{"text":"x"}'],
+    ['POST /v1/agents/bob/files?name=a', 'some bytes'], ['POST /v1/reminders', '{"text":"x","when":"1h"}'],
+  ] as const;
+  /** Open each request with `token`, hold back the end of its body, run `meanwhile`, send the rest; the statuses. */
+  async function around(token: string, meanwhile: () => void): Promise<string[]> {
+    const open = unfinished.map(([line, body]) => ({ body, ...rawRequest(`${line} HTTP/1.1\nHost: x\nAuthorization: Bearer ${token}\nContent-Length: ${body.length}\n\n${body.slice(0, 5)}`) }));
+    await until(() => lines.filter(l => l.includes('"evt":"agent.http"')).length === open.length);
+    meanwhile();
+    for (const r of open) r.sock.write(r.body.slice(5));
+    return Promise.all(open.map(r => until(() => /^HTTP\/1\.1 (\d+)/.exec(r.answer())?.[1])));
+  }
+  const nothingDone = () => expect(['messages', 'files', 'reminders'].map(count)).toEqual([0, 0, 0]);
+
+  it('GUARD the token again after the body: a static token whose agent was removed and made anew', async () => {
+    await bus();
+    expect(await around('alice-tok', () => {
+      deleteAgent(db, 'alice');
+      registerAgent(db, { id: 'alice', token_hash: hashToken('new-tok'), hostname: 'h' });
+      aclGrant(db, 'alice', 'bob', 'test');
+    })).toEqual(['401', '401', '401', '401']);
+    nothingDone();
+    expect(readdirSync(filesDir)).toEqual([]);
+  });
+
+  it('GUARD the token again after the body: an access token whose agent was removed, or made anew without or with another id', async () => {
+    const ca = makeCa(tmp('r768-'));
+    const key = await makeKey('k1');
+    const free = net.createServer().listen(0, '127.0.0.1');
+    await new Promise(ok => free.once('listening', ok));
+    const { port } = free.address() as net.AddressInfo;
+    await new Promise(ok => free.close(ok));
+    const issuer = startIssuer(port, ca, [key]);
+    const verifier = createOidcVerifier({ issuer: issuer.url, audience: 'mesh', idClaim: 'preferred_username', caFile: ca.caFile, jwksFile: null, adminAudience: null }, { log: () => {} });
+    try {
+      await until(() => verifier.ready());
+      const make = (sub: string | null) => {
+        registerAgent(db, { id: 'alice', token_hash: hashToken('unused'), hostname: 'h' });
+        if (sub !== null) setOidcSub(db, 'alice', issuer.url, sub);
+        aclGrant(db, 'alice', 'bob', 'test');
+      };
+      const token = await accessToken(key, { iss: issuer.url, aud: 'mesh', sub: 'u-alice', preferred_username: 'alice', client_id: 'alice' });
+      const cases: [string, () => void, string][] = [
+        ['removed', () => {}, '401'], ['without an id', () => make(null), '401'], ['another id', () => make('u-other'), '401'], ['the same id', () => make('u-alice'), '200'],
+      ];
+      for (const [name, again, status] of cases) {
+        await bus({ oidc: verifier, staticTokens: false });
+        setOidcSub(db, 'alice', issuer.url, 'u-alice');
+        expect({ name, got: await around(token, () => { deleteAgent(db, 'alice'); again(); }) }).toEqual({ name, got: [status, status, status, status] });
+        if (status === '401') { nothingDone(); expect(getAgentById(db, 'alice') === null).toBe(name === 'removed'); }
+        for (const s of raws.splice(0)) s.destroy();
+        await handle!.shutdown();
+        handle = undefined;
+        if (name !== 'the same id') db.close();
+      }
+    } finally { verifier.stop(); issuer.stop(); }
+  });
+
+  it('GUARD the token again after the body: one that has run out meanwhile, with the 30 s it is allowed at the start', async () => {
+    await bus();
+    setOidcSub(db, 'alice', 'https://issuer', 'u-alice');
+    const now = Math.floor(Date.now() / 1000);
+    const still = (exp: number) => stillSameAgent(db, 'a.b.c', { ok: true, agentId: 'alice', via: 'oidc', exp, created: false, issuer: 'https://issuer', sub: 'u-alice' });
+    expect([still(now + 60), still(now - 10), still(now - 40)]).toEqual([true, true, false]);
   });
 
   it('GUARD somebody else\'s reminder reads like one that isn\'t there, and stays', async () => {
