@@ -3,6 +3,7 @@ import {
   openDb, registerAgent, aclGrant, deleteAgent,
   grantObserver, revokeObserver, isObserver, listObservers,
 } from '../db.ts';
+import type { AgentLink } from '../agent-stream.ts';
 import { hashToken } from '../auth.ts';
 import { startWsServer, WsServerHandle } from '../ws-server.ts';
 import { startHttpAdmin, HttpAdminHandle } from '../http-admin.ts';
@@ -443,7 +444,7 @@ describe('tap — MCP-path ingress is tapped via the shared observerIndex', () =
   let wsPort: number;
   let base: string;
   let observerIndex: Map<string, WebSocket>;
-  let agentIndex: Map<string, WebSocket>;
+  let agentIndex: Map<string, AgentLink>;
   let filesDir: string;
 
   beforeEach(async () => {

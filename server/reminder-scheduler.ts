@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { WebSocket } from 'ws';
+import type { AgentLink } from './agent-stream.ts';
 import {
   getDueReminders,
   insertMessage,
@@ -18,7 +19,7 @@ export interface ReminderSchedulerHandle {
 
 export function startReminderScheduler(
   db: Database,
-  agentIndex: Map<string, WebSocket>,
+  agentIndex: Map<string, AgentLink>,
   intervalMs?: number
 ): ReminderSchedulerHandle {
   const interval = intervalMs ?? 10_000;

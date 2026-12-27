@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { WebSocket } from 'ws';
 import { unlinkSync } from 'fs';
+import type { AgentLink } from './agent-stream.ts';
 import { countExpiredUndeliveredSince, sweepRetention, sweepFileRetention, deleteExpiredFiles, deleteDeliveredOneShots, sweepRelays, listDisabledPeerAliases } from './db.ts';
 import { incExpiredByKind } from './metrics.ts';
 
@@ -29,7 +30,7 @@ export function startCleanup(
    *  carried forward: every caller passes it positionally, and removing it
    *  would silently shift `intervalMs` into its place at four call sites. The
    *  underscore says "deliberately unused", not "forgotten". */
-  _agentIndex: Map<string, WebSocket>,
+  _agentIndex: Map<string, AgentLink>,
   intervalMs?: number,
   retentionMs?: number | null,
   // F1a: alias -> peer socket, so the sweep can close a revoked peer's live

@@ -38,6 +38,7 @@ export type EnqueuedEvent = string;
 // ──────────────────────────────────────────────
 
 import { PeerClient } from '../client/src/peer-client.ts';
+import type { AgentLink } from './agent-stream.ts';
 import {
   drainOutbound, expireStaleOutbound, markMessageFailed, markDelivered,
   listEnabledOutboundPeers, endOutboundPeering,
@@ -47,7 +48,6 @@ import { RELAY_DEDUPE_MS } from './cleanup.ts';
 import { validateOutboundPeerUrl } from './admin-outbound.ts';
 import { incPeerRelay } from './metrics.ts';
 import type { Database } from 'bun:sqlite';
-import type { WebSocket } from 'ws';
 
 /** Backstop tick — the drain also runs on connect and on borderEvents, so this
  *  only catches a missed signal. Not the primary trigger. */
@@ -147,7 +147,7 @@ export class Forwarder {
   constructor(
     private readonly db: Database,
     private row: OutboundPeer,
-    private readonly agentIndex: Map<string, WebSocket>,
+    private readonly agentIndex: Map<string, AgentLink>,
     // MESH_TLS_CA: the CA this bus verifies the peers it dials against. It
     // REPLACES the runtime's default trust store for these connections (see
     // the SDK's `ca` option) — a private range trusts exactly its own CA.
@@ -441,7 +441,7 @@ export const forwarders = new Map<string, Forwarder>();
  * the front half inert between the two merges, and it means the boot path had
  * no owner until now.
  */
-export function startBorder(db: Database, agentIndex: Map<string, WebSocket>, opts: { ca?: string | null } = {}): {
+export function startBorder(db: Database, agentIndex: Map<string, AgentLink>, opts: { ca?: string | null } = {}): {
   create: (row: OutboundPeer) => void;
   stop: (alias: string) => void;
   stopAll: () => void;

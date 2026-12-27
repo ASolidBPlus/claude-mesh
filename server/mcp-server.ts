@@ -8,6 +8,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { Database } from 'bun:sqlite';
 import { WebSocket } from 'ws';
+import type { AgentLink } from './agent-stream.ts';
 import { listAgents, aclGrant, aclRevoke, getAgentSubscriptions, getAgentById, getPendingMessages } from './db.ts';
 import { adminTokenMatches } from './auth.ts';
 
@@ -160,7 +161,7 @@ type ToolResult = { content: { type: 'text'; text: string }[]; isError: boolean 
 interface ToolCtx {
   args: Record<string, unknown>;
   db: Database;
-  agentIndex: Map<string, WebSocket>;
+  agentIndex: Map<string, AgentLink>;
   observerIndex: Map<string, WebSocket>;
   /** The configured MESH_ADMIN_TOKEN, for the ACL tools' admin gate (#8). */
   adminToken: string;
@@ -482,7 +483,7 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
 
 export async function startMcpServer(
   db: Database,
-  agentIndex: Map<string, WebSocket> = new Map(),
+  agentIndex: Map<string, AgentLink> = new Map(),
   observerIndex: Map<string, WebSocket> = new Map(),
   /** MESH_ADMIN_TOKEN, for the ACL tools' admin gate (#8). Defaults to '' —
       which `adminTokenOk` treats as "no admin operations are possible",

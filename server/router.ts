@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import { WebSocket } from 'ws';
 import { writeFileSync } from 'fs';
 import { join } from 'path';
+import { AgentStream, type AgentLink } from './agent-stream.ts';
 import {
   getAgentById,
   aclCheck,
@@ -31,6 +32,8 @@ import {
   getFileByMsgId,
   getFile,
   markFileDelivered,
+  getPendingFiles,
+  getUnackedDeliveredFiles,
   FileRecord,
   listCrossBorderObservers,
   LOCAL_ID_RE, principalKnown,
@@ -139,7 +142,7 @@ export interface DeliverableMessage {
  */
 export function deliverOrQueue(
   db: Database,
-  agentIndex: Map<string, WebSocket>,
+  agentIndex: Map<string, AgentLink>,
   msg: DeliverableMessage
 ): void {
   const recipientWs = agentIndex.get(msg.to_agent);
@@ -313,7 +316,7 @@ export function isHomeTopic(db: Database, t: string): boolean {
  */
 export function fanOutTopicLocal(
   db: Database,
-  agentIndex: Map<string, WebSocket>,
+  agentIndex: Map<string, AgentLink>,
   m: {
     topic: string;
     from_agent: string;
@@ -527,7 +530,7 @@ export function enqueueOutboundTopicRows(
  */
 function fanOutHomeTopicPublish(
   db: Database,
-  agentIndex: Map<string, WebSocket>,
+  agentIndex: Map<string, AgentLink>,
   m: Parameters<typeof fanOutTopicLocal>[2],
 ): { alias: string; id: string }[] {
   fanOutTopicLocal(db, agentIndex, m);
@@ -610,7 +613,7 @@ export function stampOrigin(
 
 export function routeRelay(
   db: Database,
-  agentIndex: Map<string, WebSocket>,
+  agentIndex: Map<string, AgentLink>,
   peer: Peer,
   frame: RelayFrameIn,
   observerIndex: Map<string, WebSocket> = new Map()
@@ -943,7 +946,7 @@ export function routeRelay(
 
 export function routeDirect(
   db: Database,
-  agentIndex: Map<string, WebSocket>,
+  agentIndex: Map<string, AgentLink>,
   from_agent: string,
   frame: SendFrame,
   observerIndex: Map<string, WebSocket> = new Map(),
@@ -1192,26 +1195,53 @@ export function drainQueue(
   const again = redeliverSince === null ? [] : getUnackedDeliveredMessages(db, agentId, redeliverSince);
   const redeliver = new Set(again.map((m) => m.id));
   const rows = again.length === 0 ? pending : [...pending, ...again].sort((x, y) => x.sent_at - y.sent_at);
-  for (const msg of rows) {
-    if (redeliver.has(msg.id)) {
-      ws.send(buildDeliverFrame(msg, identityOf(msg.from_agent), true));
-      incMsgStatus(msg.kind, 'redelivered');
-      incBytes('out', Buffer.byteLength(msg.payload, 'utf8'));
-      continue;
-    }
-    ws.send(buildDeliverFrame(msg, identityOf(msg.from_agent)));
-    markDelivered(db, msg.id);
-    incMsgStatus(msg.kind, 'delivered');
-    const kind = trafficKind(msg.kind);
-    incReceived(agentId, { kind, from: msg.from_agent, to: kind === 'topic' ? null : agentId, topic: msg.topic });
-    incBytes('out', Buffer.byteLength(msg.payload, 'utf8'));
-  }
+  for (const msg of rows) deliverRow(db, agentId, ws, msg, redeliver.has(msg.id));
   return pending.length;
+}
+
+/** Send one stored row to its receiver; `again` when it was delivered before. */
+function deliverRow(db: Database, agentId: string, link: AgentLink, msg: Message, again: boolean): void {
+  link.send(buildDeliverFrame(msg, identityOf(msg.from_agent), again));
+  incBytes('out', Buffer.byteLength(msg.payload, 'utf8'));
+  if (again) {
+    incMsgStatus(msg.kind, 'redelivered');
+    return;
+  }
+  markDelivered(db, msg.id);
+  incMsgStatus(msg.kind, 'delivered');
+  const kind = trafficKind(msg.kind);
+  incReceived(agentId, { kind, from: msg.from_agent, to: kind === 'topic' ? null : agentId, topic: msg.topic });
+}
+
+/**
+ * R-800: what a stream gets on login, messages and files alike. First what was
+ * delivered at or after `since` and never confirmed, in the order of its first
+ * delivery: a reader that is cut off names the last thing it got, and then
+ * nothing it is still owed was delivered before that. Then what is new.
+ *
+ * It stops, and ends the stream, once the reader has enough to take. The rest
+ * stays as it was, and the reader comes back for it.
+ */
+export function drainStream(db: Database, address: string, stream: AgentStream, since: number): void {
+  const message = (msg: Message, again: boolean) => ({ delivered: msg.delivered_at, sent: msg.sent_at, go: () => deliverRow(db, address, stream, msg, again) });
+  const file = (f: FileRecord, again: boolean) => ({ delivered: f.delivered_at, sent: f.sent_at, go: () => announceFile(db, stream, f, again) });
+  const owed = [
+    ...getUnackedDeliveredMessages(db, address, since).map(m => message(m, true)),
+    ...getUnackedDeliveredFiles(db, address, since).map(f => file(f, true)),
+  ].sort((a, b) => a.delivered! - b.delivered!);
+  const fresh = [
+    ...getPendingMessages(db, address).map(m => message(m, false)),
+    ...getPendingFiles(db, address).map(f => file(f, false)),
+  ].sort((a, b) => a.sent - b.sent);
+  for (const row of [...owed, ...fresh]) {
+    if (stream.full) { stream.close(); return; }
+    row.go();
+  }
 }
 
 export function routePublish(
   db: Database,
-  agentIndex: Map<string, WebSocket>,
+  agentIndex: Map<string, AgentLink>,
   from_agent: string,
   frame: PublishFrame,
   observerIndex: Map<string, WebSocket> = new Map(),
@@ -1508,7 +1538,7 @@ export function routeUnsubscribe(
 
 export function routeFile(
   db: Database,
-  agentIndex: Map<string, WebSocket>,
+  agentIndex: Map<string, AgentLink>,
   from_agent: string,
   frame: FileSendFrame,
   maxFileBytes: number,
@@ -1635,7 +1665,7 @@ export function routeFile(
       group_id: frame.group_id ?? null,
     });
     recipientWs.send(deliverFrame);
-    markFileDelivered(db, file_id);
+    markFileDelivered(db, file_id, recipientWs instanceof AgentStream);
     incMsgStatus('file', 'delivered');
     incReceived(frame.to, { kind: 'file', from: from_agent, to: frame.to, topic: null });
   }
@@ -1658,35 +1688,30 @@ export function drainFileQueue(
   agentId: string,
   ws: WebSocket
 ): number {
-  const now = Date.now();
-  const pendingFiles = db.prepare(`
-    SELECT id, from_agent, to_agent, filename, content_type, size_bytes, file_path, sent_at, expires_at, delivered_at, caption, reply_to_msg_id, group_id FROM files
-    WHERE to_agent = ?
-      AND delivered_at IS NULL
-      AND (expires_at IS NULL OR expires_at >= ?)
-    ORDER BY sent_at ASC
-  `).all(agentId, now) as FileRecord[];
-
-  for (const file of pendingFiles) {
-    const deliverFrame = JSON.stringify({
-      type: 'file_deliver',
-      file_id: file.id,
-      from: file.from_agent,
-      identity: identityOf(file.from_agent),   // R-377
-      to: file.to_agent,
-      filename: file.filename,
-      content_type: file.content_type,
-      size_bytes: file.size_bytes,
-      sent_at: file.sent_at,
-      fetch_url: `/files/${file.id}`,
-      caption: file.caption,
-      reply_to_msg_id: file.reply_to_msg_id,
-      group_id: file.group_id,
-    });
-    ws.send(deliverFrame);
-    markFileDelivered(db, file.id);
-    incReceived(file.to_agent, { kind: 'file', from: file.from_agent, to: file.to_agent, topic: null });
-  }
-
+  const pendingFiles = getPendingFiles(db, agentId);
+  for (const file of pendingFiles) announceFile(db, ws, file, false);
   return pendingFiles.length;
+}
+
+/** Tell a receiver of one stored file; `again` when it was told before. */
+function announceFile(db: Database, link: AgentLink, file: FileRecord, again: boolean): void {
+  link.send(JSON.stringify({
+    type: 'file_deliver',
+    file_id: file.id,
+    from: file.from_agent,
+    identity: identityOf(file.from_agent),   // R-377
+    to: file.to_agent,
+    filename: file.filename,
+    content_type: file.content_type,
+    size_bytes: file.size_bytes,
+    sent_at: file.sent_at,
+    fetch_url: `/files/${file.id}`,
+    caption: file.caption,
+    reply_to_msg_id: file.reply_to_msg_id,
+    group_id: file.group_id,
+    ...(again ? { redelivered: true } : {}),
+  }));
+  if (again) return;
+  markFileDelivered(db, file.id, link instanceof AgentStream);
+  incReceived(file.to_agent, { kind: 'file', from: file.from_agent, to: file.to_agent, topic: null });
 }

@@ -3,19 +3,20 @@ import { Database } from 'bun:sqlite';
 import * as http from 'http';
 import * as https from 'https';
 import * as net from 'net';
-import { ALIAS_SUFFIX_RE, getAgentById, setOnline, clearAllOnline, getPeerByAlias, touchPeer, touchAgent, touchAlive, touchResponded, getPendingMessages, markAcked, listAclPeers, insertReminder, isObserver, markTlsSeen, isTlsLatched, recordAgentConnection, setAgentStatus, clearAgentStatusIfSet, AGENT_STATUSES, type AgentStatus } from './db.ts';
+import { ALIAS_SUFFIX_RE, getAgentById, setOnline, clearAllOnline, getPeerByAlias, touchPeer, touchAgent, touchAlive, getPendingMessages, markAcked, listAclPeers, insertReminder, deliveredAt, isObserver, markTlsSeen, isTlsLatched, recordAgentConnection } from './db.ts';
 import { validateToken } from './auth.ts';
 import { PEER_PROTOCOL_VERSION } from './wire-version.ts';  // #131: via the tiny module, never cross-package from here
-import { cancelOwnReminder, ownReminders, planReminder, rosterFor } from './agent-ops.ts';
+import { agentResponded, cancelOwnReminder, ownReminders, planReminder, rosterFor, setOwnStatus } from './agent-ops.ts';
 import { DEFAULT_HTTP_TTL_MS, UNAUTHORIZED_BODY, agentDoorRoutes } from './agent-door.ts';
 import {
   routeDirect, routeRelay, drainQueue, SendFrame,
   routePublish, routeSubscribe, routeUnsubscribe,
-  routeFile, drainFileQueue, FileSendFrame,
+  routeFile, drainFileQueue, drainStream, FileSendFrame,
   PublishFrame, SubscribeFrame, UnsubscribeFrame,
 } from './router.ts';
 import { incMsgStatus, incReceived, incBytes } from './metrics.ts';
 import type { ServerTls } from './tls-config.ts';
+import { AgentStream, type AgentLink, type Resume } from './agent-stream.ts';
 import { recordCaller, normaliseIp } from './connections.ts';
 import { PEER_REGISTER_ROUTE, FILE_ROUTE, MESSAGES_ROUTE, serveRoute, noteTokenRequest } from './http-admin.ts';
 import { routeLabel, type Route } from './admin-ctx.ts';
@@ -33,7 +34,7 @@ export { PEER_PROTOCOL_VERSION };
 
 export interface WsServerHandle {
   wss: WebSocketServer;
-  agentIndex: Map<string, WebSocket>;
+  agentIndex: Map<string, AgentLink>;
   /** F1a: alias -> the peer mesh's live socket. Separate from agentIndex on
    *  purpose: a peer is not an agent, and merging them would let one lookup
    *  return something with the other's semantics. */
@@ -49,7 +50,7 @@ export interface WsServerHandle {
 }
 
 interface ConnState {
-  ws: WebSocket;
+  ws: AgentLink;
   agentId: string | null;
   /** F1a: set iff this socket authenticated as a PEER MESH. Mutually exclusive
    *  with agentId by construction — the credential decides which, and #98's
@@ -134,7 +135,7 @@ interface FrameCtx {
   db: Database;
   frame: Record<string, unknown>;
   parsed: unknown;
-  agentIndex: Map<string, WebSocket>;
+  agentIndex: Map<string, AgentLink>;
   observerIndex: Map<string, WebSocket>;
   maxFileBytes: number;
   filesDir: string;
@@ -152,11 +153,11 @@ interface AuthCtx {
   db: Database;
   frame: Record<string, unknown>;
   parsed: unknown;
-  agentIndex: Map<string, WebSocket>;
+  agentIndex: Map<string, AgentLink>;
   peerIndex: Map<string, WebSocket>;
   observerIndex: Map<string, WebSocket>;
   presenceState: Map<string, PresenceState>;
-  broadcastStatus: (agentId: string, online: boolean, lastSeen: number, excludeWs: WebSocket | null) => void;
+  broadcastStatus: (agentId: string, online: boolean, lastSeen: number, excludeWs: AgentLink | null) => void;
   /** R-65: true only when TLS runs BESIDE plaintext (side-by-side mode). */
   latchOnTls: boolean;
   redeliveryWindowMs: number;
@@ -462,6 +463,36 @@ function handleAuthFrame(ctx: AuthCtx): void {
     ws.close(1008, 'auth failed');
     return;
   }
+  logIn({
+    link: ws, state, db, agentIndex, observerIndex, presenceState, broadcastStatus, latchOnTls, redeliveryWindowMs,
+    agentId, aliasSuffix, ackCapable: capabilities.includes('ack'), oidc: oidc?.ok === true ? oidc : null,
+  });
+}
+
+/** What a login needs once the credential is good. Live references, as in AuthCtx. */
+interface LoginCtx extends Pick<AuthCtx, 'state' | 'db' | 'agentIndex' | 'observerIndex' | 'presenceState' | 'broadcastStatus' | 'latchOnTls' | 'redeliveryWindowMs'> {
+  link: AgentLink;
+  /** The agent row the credential is for, and which of its mailboxes. */
+  agentId: string;
+  aliasSuffix: string | null;
+  ackCapable: boolean;
+  /** The access token, or null for a static one. */
+  oidc: Extract<AgentAuthResult, { ok: true }> | null;
+  /** R-800: the link that has the mailbox is this one's own earlier stream,
+   *  so it is replaced without being told that somebody else took over. */
+  returning?: boolean;
+}
+
+/**
+ * Everything after the credential check: the mailbox, newest-wins, the queue
+ * and presence. One function for a socket (above) and a stream (R-800,
+ * `openStream` below). A stream's queue is sent by its caller afterwards,
+ * because that may end it.
+ */
+function logIn(ctx: LoginCtx): void {
+  const { link: ws, state, db, agentIndex, observerIndex, presenceState, broadcastStatus, latchOnTls, redeliveryWindowMs, agentId, aliasSuffix, oidc } = ctx;
+  const stream = ws instanceof AgentStream;
+
   // Recorded only where a plaintext WS listener exists BESIDE the TLS one.
   // On a #215 single-listener bus every auth is TLS and the admin listener is
   // plain, so latching there would refuse every agent's own /messages and
@@ -482,7 +513,7 @@ function handleAuthFrame(ctx: AuthCtx): void {
   state.agentId = address;
   state.identity = agentId;
   state.alias = aliasSuffix === null ? null : address;
-  state.ackCapable = capabilities.includes('ack');
+  state.ackCapable = ctx.ackCapable;
 
   // #92 — NEWER WINS. A second successful auth for the same agent id
   // DISPLACES the first socket.
@@ -510,7 +541,7 @@ function handleAuthFrame(ctx: AuthCtx): void {
   agentIndex.set(address, ws);
   if (displaced !== undefined && displaced !== ws) {
     try {
-      displaced.send(JSON.stringify({
+      if (!ctx.returning) displaced.send(JSON.stringify({
         type: 'error', code: 'DISPLACED',
         message: 'displaced by a newer connection',
       }));
@@ -519,11 +550,11 @@ function handleAuthFrame(ctx: AuthCtx): void {
     // than dropped, and does not reconnect into a fight with itself.
     try { displaced.close(1008, 'displaced by a newer connection'); } catch (_) { /* ignore */ }
   }
-  logAuth(db, state, agentId, { displaced: displaced !== undefined && displaced !== ws, ...(state.alias !== null ? { alias: state.alias } : {}), ...(oidc !== undefined ? { via: 'oidc', issuer: oidc.issuer ?? null } : {}) });
+  logAuth(db, state, agentId, { displaced: displaced !== undefined && displaced !== ws, ...(state.alias !== null ? { alias: state.alias } : {}), ...(oidc !== null ? { via: 'oidc', issuer: oidc.issuer ?? null } : {}), ...(stream ? { stream: true } : {}) });
   // R-65 M6: the persisted per-agent report, and — for an observer — the
   // in-memory caller list too, which is where the operator looks for
   // non-agent callers.
-  const scheme = state.tls ? 'wss' : 'ws';
+  const scheme = stream ? (state.tls ? 'https' : 'http') : state.tls ? 'wss' : 'ws';
   try {
     recordAgentConnection(db, agentId, scheme, state.srcIp);
     if (isObserver(db, agentId)) recordCaller(state.srcIp, 'observer', scheme);
@@ -543,10 +574,12 @@ function handleAuthFrame(ctx: AuthCtx): void {
   const queued_files = pendingFileRows.cnt;
 
   try {
-    ws.send(JSON.stringify({ type: 'auth_ok', agent_id: address, queued, queued_files, ...(oidc?.ok === true && oidc.exp !== null ? { token_exp: oidc.exp } : {}) }));
+    ws.send(JSON.stringify({ type: 'auth_ok', agent_id: address, queued, queued_files, ...(oidc !== null && oidc.exp !== null ? { token_exp: oidc.exp } : {}) }));
   } catch (_) { /* ignore */ }
-  drainQueue(db, address, ws, state.ackCapable ? Date.now() - redeliveryWindowMs : null);
-  drainFileQueue(db, address, ws);
+  if (!stream) {
+    drainQueue(db, address, ws, state.ackCapable ? Date.now() - redeliveryWindowMs : null);
+    drainFileQueue(db, address, ws);
+  }
 
   // R-377: an alias session stops here. It neither announces nor changes
   // presence (fred online = the plain session), and it is never an observer.
@@ -614,12 +647,29 @@ function handleAuthFrame(ctx: AuthCtx): void {
   // writer, so a non-observer connection can never receive a tap frame.
   // Wrapped so an observer-lookup failure can never break auth or delivery.
   try {
-    if (isObserver(db, agentId)) {
-      observerIndex.set(agentId, ws);
-    }
+    // R-800: a stream gets no tap frames. The socket it replaced leaves its
+    // entry behind, since its teardown sees that it isn't the current one.
+    if (ws instanceof AgentStream) observerIndex.delete(agentId);
+    else if (isObserver(db, agentId)) observerIndex.set(agentId, ws);
   } catch (_) { /* tap must never affect auth or delivery */ }
+}
 
-  return;
+/**
+ * R-406: a session opened with an OIDC access token ends when the token does.
+ * The client is told why (a typed code), then the socket closes with the same
+ * reason; a client with a token provider simply reconnects with a fresh one. A
+ * stream (R-800) just ends.
+ */
+function armExpiry(link: AgentLink, state: ConnState, exp: number): void {
+  if (state.expiryTimer !== null) clearTimeout(state.expiryTimer);
+  const ms = Math.min(Math.max(exp * 1000 - Date.now(), 0), 2_147_000_000);
+  state.expiryTimer = setTimeout(() => {
+    console.log(JSON.stringify({ evt: 'agent.session_expired', agent_id: state.agentId, at: Date.now() }));
+    try { link.send(JSON.stringify({ type: 'error', code: 'TOKEN_EXPIRED', message: 'the access token expired; reconnect with a fresh one' })); } catch (_) { /* ignore */ }
+    try { link.close(4001, 'TOKEN_EXPIRED'); } catch (_) { /* ignore */ }
+    setTimeout(() => { try { link.terminate(); } catch (_) { /* ignore */ } }, 500).unref?.();
+  }, ms);
+  state.expiryTimer.unref?.();
 }
 
 /**
@@ -627,16 +677,16 @@ function handleAuthFrame(ctx: AuthCtx): void {
  * AuthCtx: every field is a LIVE reference, never a snapshot.
  */
 export interface CloseCtx {
-  ws: WebSocket;
+  ws: AgentLink;
   db: Database;
-  registry: Map<WebSocket, ConnState>;
-  connections: Set<WebSocket>;
-  agentIndex: Map<string, WebSocket>;
+  registry: Map<AgentLink, ConnState>;
+  connections: Set<AgentLink>;
+  agentIndex: Map<string, AgentLink>;
   peerIndex: Map<string, WebSocket>;
   observerIndex: Map<string, WebSocket>;
   presenceState: Map<string, PresenceState>;
   presenceDebounceMs: number;
-  broadcastStatus: (agentId: string, online: boolean, lastSeen: number, excludeWs: WebSocket | null) => void;
+  broadcastStatus: (agentId: string, online: boolean, lastSeen: number, excludeWs: AgentLink | null) => void;
   clearAuthTimer: () => void;
 }
 
@@ -797,16 +847,7 @@ function handlePing(ctx: FrameCtx): void {
 function handleLoopAlive(ctx: FrameCtx): void {
   const { state, db } = ctx;
   if (state.agentId === null) return;
-  touchResponded(db, state.agentId);
-  // A LIMITED AGENT THAT IS ACTING IS NO LONGER LIMITED. loop_alive is sent
-  // only from the plugin's tool-call dispatch — the loop acting — so its
-  // arrival is proof the limit has lifted, whatever set it. Clearing here
-  // rather than waiting for an explicit `status: null` makes the clear robust
-  // to the one miss that matters: the plugin failing to recognise the
-  // harness's reset record, which would otherwise leave a working agent
-  // labelled limited indefinitely. Conditional, so the per-turn cost is one
-  // indexed no-op UPDATE.
-  clearAgentStatusIfSet(db, state.agentId);
+  agentResponded(db, state.agentId);
 }
 
 /**
@@ -822,16 +863,11 @@ function handleStatus(ctx: FrameCtx): void {
   const reply = (frame: Record<string, unknown>): void => {
     try { ws.send(JSON.stringify(ref === undefined ? frame : { ...frame, ref })); } catch (_) { /* ignore */ }
   };
-  const status = f.status;
-  if (status !== null && !(AGENT_STATUSES as readonly unknown[]).includes(status)) {
-    reply({ type: 'error', code: 'INVALID_STATUS', message: `status must be one of ${AGENT_STATUSES.map(s => JSON.stringify(s)).join(', ')} or null` });
+  const refusal = setOwnStatus(db, state.agentId!, f.status, f.detail);
+  if (refusal !== null) {
+    reply({ type: 'error', code: 'INVALID_STATUS', message: refusal });
     return;
   }
-  if (f.detail !== undefined && f.detail !== null && typeof f.detail !== 'string') {
-    reply({ type: 'error', code: 'INVALID_STATUS', message: 'detail must be a string' });
-    return;
-  }
-  setAgentStatus(db, state.agentId!, status as AgentStatus | null, (f.detail as string | null | undefined) ?? null);
   reply({ type: 'ack', ok: true });
 }
 
@@ -1283,7 +1319,7 @@ export function startWsServer(
             noteTokenRequest(db, req, auth, routeLabel(req.method, route), tls, 'ws');
             await serveRoute(route, {
               req, res, db, url, params, agentIndex, observerIndex, peerIndex,
-              forwarders: {}, maxFileBytes, filesDir, auth, tokenStillValid: () => stillSameAgent(db, token, who), oidcIssuers: tokenAuth.oidc?.issuers ?? [],
+              forwarders: {}, maxFileBytes, filesDir, auth, tokenStillValid: () => stillSameAgent(db, token, who), openStream: openStream(req, res, tls, who), oidcIssuers: tokenAuth.oidc?.issuers ?? [],
             }, 'ws');
           })();
           return;
@@ -1395,12 +1431,12 @@ export function startWsServer(
         wss.handleUpgrade(req, socket, head, (ws: WebSocket) => wss.emit('connection', ws, req, spec.scheme, release));
       });
     }
-    const connections = new Set<WebSocket>();
+    const connections = new Set<AgentLink>();
     const sockets = new Set<net.Socket>();
     // Connection registry: ws -> state
-    const registry = new Map<WebSocket, ConnState>();
+    const registry = new Map<AgentLink, ConnState>();
     // Reverse index: agentId -> ws
-    const agentIndex = new Map<string, WebSocket>();
+    const agentIndex = new Map<string, AgentLink>();
     // F1a: alias -> peer socket. In memory ONLY, and deliberately so: it is the
     // online truth for peers, and after #87 a durable liveness claim that
     // outlives the process is exactly what must not exist. A restart clears it,
@@ -1428,7 +1464,7 @@ export function startWsServer(
     // it no longer does. Intended — an agent does not need its own presence
     // event — and the only reachable case requires both a second socket AND a
     // self-edge, but it is a behaviour change and is pinned by a test.
-    function broadcastStatus(agentId: string, online: boolean, lastSeen: number, excludeWs: WebSocket | null) {
+    function broadcastStatus(agentId: string, online: boolean, lastSeen: number, excludeWs: AgentLink | null) {
       const subject = getAgentById(db, agentId);
       const statusMsg = JSON.stringify({ type: 'agent_status', agent_id: agentId, online, last_seen: lastSeen, last_alive: subject?.last_alive ?? null, last_responded: subject?.last_responded ?? null, status: subject?.status ?? null, status_detail: subject?.status_detail ?? null, status_at: subject?.status_at ?? null });
       const peers = listAclPeers(db, agentId);
@@ -1439,6 +1475,44 @@ export function startWsServer(
         }
       }
     }
+
+    /**
+     * R-800: make a request's answer the agent's connection, as a socket's
+     * login would. False, and nothing has happened, when the reader comes back
+     * (`resume`) and another listener has the mailbox by then.
+     */
+    const openStream = (req: http.IncomingMessage, res: http.ServerResponse, tls: boolean, who: Extract<AgentAuthResult, { ok: true }>) =>
+      (aliasSuffix: string | null, resume: Resume | null): boolean => {
+        const address = aliasSuffix === null ? who.agentId : `${who.agentId}+${aliasSuffix}`;
+        const holder = agentIndex.get(address);
+        const returning = resume !== null && holder instanceof AgentStream && holder.listener === resume.listener;
+        if (resume !== null && !returning && holder?.readyState === WebSocket.OPEN) return false;
+        // Gone while its token was being checked: there is no end to wait for.
+        if (res.destroyed || req.socket.destroyed) return true;
+
+        const windowMs = opts.redeliveryWindowMs ?? DEFAULT_REDELIVERY_WINDOW_MS;
+        const from = resume?.last ? deliveredAt(db, resume.last.kind, resume.last.id, address) ?? 0 : 0;
+        const stream = new AgentStream(db, address, res, resume, (ended) => {
+          if (state.expiryTimer !== null) clearTimeout(state.expiryTimer);
+          handleSocketClose({
+            ws: ended, db, registry, connections, agentIndex, peerIndex, observerIndex,
+            presenceState, presenceDebounceMs, broadcastStatus, clearAuthTimer: () => {},
+          });
+        });
+        const state: ConnState = {
+          ws: stream, agentId: null, peerAlias: null, authed: false, tls, srcIp: normaliseIp(req.socket.remoteAddress),
+          ackCapable: false, identity: null, alias: null, upgradeBearer: null, expiryTimer: null, tokenExp: who.exp, tokenIssuer: who.issuer,
+        };
+        connections.add(stream);
+        registry.set(stream, state);
+        logIn({
+          link: stream, state, db, agentIndex, observerIndex, presenceState, broadcastStatus, latchOnTls: sideBySide, redeliveryWindowMs: windowMs,
+          agentId: who.agentId, aliasSuffix, ackCapable: true, oidc: who.via === 'oidc' ? who : null, returning,
+        });
+        if (who.exp !== null) armExpiry(stream, state, who.exp);
+        drainStream(db, address, stream, Math.max(from, Date.now() - windowMs));
+        return true;
+      };
 
     // Track all raw TCP sockets so we can destroy them on shutdown
     for (const { server } of listeners) {
@@ -1611,7 +1685,7 @@ export function startWsServer(
               // Authenticated (agent or peer): no longer an unauthenticated socket.
               if (!state.authed) return;
               releasePreAuth();
-              if (oidc?.ok === true && oidc.exp !== null) { state.tokenExp = oidc.exp; state.tokenIssuer = oidc.issuer; armExpiry(oidc.exp); }
+              if (oidc?.ok === true && oidc.exp !== null) { state.tokenExp = oidc.exp; state.tokenIssuer = oidc.issuer; armExpiry(ws, state, oidc.exp); }
             };
             // R-406: an OIDC access token — in the frame, or on the upgrade
             // when the frame has none — is verified first (async), then the
@@ -1810,10 +1884,6 @@ export function startWsServer(
         };
         ws.on('message', onMessage);
 
-        // R-406: a session opened with an OIDC access token ends when the
-        // token does. The client is told why (a typed code), then the socket
-        // closes with the same reason; a client with a token provider simply
-        // reconnects with a fresh one.
         /**
          * R-406: an `auth` frame on an authenticated OIDC session. Accepted
          * only if the token verifies, is from the issuer the session began with
@@ -1847,22 +1917,10 @@ export function startWsServer(
             if (binding !== null) return refuse(binding === 'missing' ? 'agent_gone' : binding.toLowerCase());
             if (state.tokenExp === null || v.exp <= before || v.exp <= state.tokenExp) return refuse('exp_not_later');
             state.tokenExp = v.exp;
-            armExpiry(v.exp);
+            armExpiry(ws, state, v.exp);
             console.log(JSON.stringify({ evt: 'agent.reauth', agent_id: state.agentId, ok: true, at: Date.now() }));
             try { ws.send(JSON.stringify({ type: 'ack', ...ref, ok: true, token_exp: v.exp })); } catch (_) { /* ignore */ }
           });
-        };
-
-        const armExpiry = (exp: number): void => {
-          if (state.expiryTimer !== null) clearTimeout(state.expiryTimer);
-          const ms = Math.min(Math.max(exp * 1000 - Date.now(), 0), 2_147_000_000);
-          state.expiryTimer = setTimeout(() => {
-            console.log(JSON.stringify({ evt: 'agent.session_expired', agent_id: state.agentId, at: Date.now() }));
-            try { ws.send(JSON.stringify({ type: 'error', code: 'TOKEN_EXPIRED', message: 'the access token expired; reconnect with a fresh one' })); } catch (_) { /* ignore */ }
-            try { ws.close(4001, 'TOKEN_EXPIRED'); } catch (_) { /* ignore */ }
-            setTimeout(() => { try { ws.terminate(); } catch (_) { /* ignore */ } }, 500).unref?.();
-          }, ms);
-          state.expiryTimer.unref?.();
         };
 
         ws.on('close', () => {

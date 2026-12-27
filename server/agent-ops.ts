@@ -1,10 +1,10 @@
 /**
  * What an agent may ask for that used to live inside a socket frame handler:
- * reminders and the roster. The WS handlers (ws-server.ts) and the HTTP door
+ * reminders, the roster and an agent's own status. The WS handlers (ws-server.ts) and the HTTP door
  * (agent-door.ts) both call these, so the two can't come to different answers.
  */
 import type { Database } from 'bun:sqlite';
-import { addressSet, cancelReminder, getAgentById, getMessage, getReminder, historyPage, identityOf, listAclPeers, listAgentReminders, listAgents, queryPairMessages, POST_COPY_ID_RE, type HistoryOpts } from './db.ts';
+import { AGENT_STATUSES, addressSet, cancelReminder, clearAgentStatusIfSet, getAgentById, getMessage, getReminder, historyPage, identityOf, listAclPeers, listAgentReminders, listAgents, queryPairMessages, setAgentStatus, touchResponded, POST_COPY_ID_RE, type AgentStatus, type HistoryOpts } from './db.ts';
 import { parseDuration } from './duration.ts';
 import { cronValidate, cronNext, tzValidate, cronNextTz, isBareIso, bareIsoToUtc } from './cron.ts';
 
@@ -53,6 +53,31 @@ export function cancelOwnReminder(db: Database, agentId: string, id: unknown): s
   const rem = typeof id === 'string' && id.length > 0 ? getReminder(db, id) : null;
   if (rem === null || rem.agent_id !== agentId) return 'reminder not found';
   return cancelReminder(db, rem.id) ? null : 'reminder not found or already cancelled';
+}
+
+/** Set the agent's own status, or clear it with null; the refusal's words, or null when done. */
+export function setOwnStatus(db: Database, agentId: string, status: unknown, detail: unknown): string | null {
+  if (status !== null && !(AGENT_STATUSES as readonly unknown[]).includes(status)) {
+    return `status must be one of ${AGENT_STATUSES.map(s => JSON.stringify(s)).join(', ')} or null`;
+  }
+  if (detail !== undefined && detail !== null && typeof detail !== 'string') return 'detail must be a string';
+  setAgentStatus(db, agentId, status as AgentStatus | null, detail ?? null);
+  return null;
+}
+
+/**
+ * The agent's loop has acted (`loop_alive` on a socket, `responded` on the door).
+ *
+ * A LIMITED AGENT THAT IS ACTING IS NO LONGER LIMITED: whatever set the status,
+ * this is proof that the limit has lifted. Clearing here rather than waiting for
+ * an explicit null makes the clear robust to the one miss that matters: the
+ * sender failing to recognise the harness's reset record, which would otherwise
+ * leave a working agent labelled limited indefinitely. Conditional, so the
+ * per-turn cost is one indexed no-op UPDATE.
+ */
+export function agentResponded(db: Database, agentId: string): void {
+  touchResponded(db, agentId);
+  clearAgentStatusIfSet(db, agentId);
 }
 
 /** Who `caller` can see: the agents it has an ACL edge with, and itself. */
