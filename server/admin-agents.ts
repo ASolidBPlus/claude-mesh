@@ -11,6 +11,7 @@
 // through Bun.write/Bun.file; this is the delete side, and it matches
 // cleanup.ts's unlink so the two behave identically on a missing path.
 import { unlinkSync } from 'fs';
+import { AgentStream } from './agent-stream.ts';
 import {
   generateToken, hashToken,
 } from './auth.ts';
@@ -268,7 +269,9 @@ export function handleAgentDelete(ctx: AdminCtx): void {
   // gone by the time we get here).
   // R-377: an alias session logged in with the deleted agent's token; it goes
   // with the agent.
-  for (const sock of aliasSessions(ctx.agentIndex, id as string)) {
+  // R-800: its stream too, on the main mailbox as on any other.
+  const main = ctx.agentIndex.get(id as string);
+  for (const sock of [...(main instanceof AgentStream ? [main] : []), ...aliasSessions(ctx.agentIndex, id as string)]) {
     try { sock.send(JSON.stringify({ type: 'error', code: 'AGENT_DELETED', message: 'agent deleted' })); } catch { /* ignore */ }
     try { sock.terminate(); } catch { /* ignore */ }
   }

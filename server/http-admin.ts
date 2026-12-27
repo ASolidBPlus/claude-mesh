@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite';
 import * as http from 'http';
 import * as net from 'net';
 import { WebSocket } from 'ws';
+import type { AgentLink } from './agent-stream.ts';
 import { renderMetrics } from './metrics.ts';
 import { timingSafeEqual, adminTokenMatches } from './auth.ts';
 import { STATIC_ONLY, authenticateAgentCredential, isOidcToken, type AgentAuthResult, type TokenAuth } from './token-auth.ts';
@@ -247,7 +248,7 @@ export function startHttpAdmin(
   adminToken: string,
   maxFileBytes: number = 10_485_760,
   filesDir: string = '/data/files',
-  agentIndex: Map<string, WebSocket> = new Map(),
+  agentIndex: Map<string, AgentLink> = new Map(),
   observerIndex: Map<string, WebSocket> = new Map(),   // NEW — defaulted
   // F1a: alias -> peer socket, so revocation can close the connection NOW
   // rather than waiting for the sweep. Defaulted, so every existing caller and

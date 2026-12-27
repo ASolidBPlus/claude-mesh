@@ -105,7 +105,6 @@ mcp-server.ts:TS6133:'StdioServerTransport' is declared but its value is never r
 metrics.ts:TS2532:Object is possibly 'undefined'.
 metrics.ts:TS2532:Object is possibly 'undefined'.#2
 metrics.ts:TS2532:Object is possibly 'undefined'.#3
-router.ts:TS6133:'Message' is declared but its value is never read.
 router.ts:TS6133:'getFile' is declared but its value is never read.
 server.ts:TS6133:'McpServerHandle' is declared but its value is never read.
 ws-server.ts:TS6192:All imports in import declaration are unused.

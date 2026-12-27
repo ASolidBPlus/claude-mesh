@@ -558,6 +558,16 @@ export function openDb(path: string): Database {
   // as a direct send's is, rather than stored and delivered twice. Existing rows
   // get NULL; the partial UNIQUE index is the backstop under routeFile's check.
   try { db.exec('ALTER TABLE files ADD COLUMN msg_id TEXT'); } catch {}
+
+  // R-800 migration: when a file's receiver confirmed it, as `acked_at` on
+  // messages. Files that were delivered before there was a way to confirm them
+  // count as confirmed, or the first `listen` would bring them all again.
+  if (db.prepare("SELECT 1 FROM pragma_table_info('files') WHERE name = 'acked_at'").get() === null) {
+    db.transaction(() => {
+      db.exec('ALTER TABLE files ADD COLUMN acked_at INTEGER');
+      db.exec('UPDATE files SET acked_at = delivered_at WHERE delivered_at IS NOT NULL');
+    })();
+  }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_files_msg_id ON files(msg_id) WHERE msg_id IS NOT NULL');
 
   // Channel-drop migration: `last_alive` on agents — proof-of-life stamped on
@@ -1311,6 +1321,7 @@ export function deleteAgent(db: Database, id: string): string[] {
     // registered under the same id (short-lived identities reuse names) isn't
     // sent the old identity's messages as redeliveries on its first login.
     db.prepare('UPDATE messages SET acked_at = ? WHERE (to_agent = ? OR to_agent GLOB ?) AND acked_at IS NULL').run(Date.now(), id, aliases);
+    db.prepare('UPDATE files SET acked_at = ? WHERE (to_agent = ? OR to_agent GLOB ?) AND acked_at IS NULL').run(Date.now(), id, aliases);
 
     // F4: the subscriptions cascade on agent_id is GONE (the column is FK-less
     // so a remote id can be stored), so the deletion is explicit here — the
@@ -2919,8 +2930,10 @@ export function insertFile(
   return getFile(db, file.id) as FileRecord;
 }
 
+const FILE_COLUMNS = 'id, from_agent, to_agent, filename, content_type, size_bytes, file_path, sent_at, expires_at, delivered_at, caption, reply_to_msg_id, group_id';
+
 export function getFile(db: Database, id: string): FileRecord | null {
-  return db.prepare('SELECT id, from_agent, to_agent, filename, content_type, size_bytes, file_path, sent_at, expires_at, delivered_at, caption, reply_to_msg_id, group_id FROM files WHERE id = ?').get(id) as FileRecord | null;
+  return db.prepare(`SELECT ${FILE_COLUMNS} FROM files WHERE id = ?`).get(id) as FileRecord | null;
 }
 
 /** W-1727: the stored file a file_send's msg_id already names, if any: its id and sender. */
@@ -2928,8 +2941,52 @@ export function getFileByMsgId(db: Database, msgId: string): { id: string; from_
   return db.prepare('SELECT id, from_agent FROM files WHERE msg_id = ?').get(msgId) as { id: string; from_agent: string } | null;
 }
 
-export function markFileDelivered(db: Database, id: string): void {
-  db.prepare('UPDATE files SET delivered_at = ? WHERE id = ?').run(Date.now(), id);
+/** `confirmable` when the receiver can say that it has the file (R-800). A
+ *  socket can't, so what it gets counts as confirmed at once. */
+export function markFileDelivered(db: Database, id: string, confirmable = false): void {
+  const now = Date.now();
+  db.prepare('UPDATE files SET delivered_at = ?, acked_at = ? WHERE id = ?').run(now, confirmable ? null : now, id);
+}
+
+/** Files still to be announced to `address`, oldest first. */
+export function getPendingFiles(db: Database, address: string): FileRecord[] {
+  return db.prepare(`
+    SELECT ${FILE_COLUMNS} FROM files
+    WHERE to_agent = ? AND delivered_at IS NULL AND (expires_at IS NULL OR expires_at >= ?)
+    ORDER BY sent_at ASC
+  `).all(address, Date.now()) as FileRecord[];
+}
+
+/** R-800: the files' getUnackedDeliveredMessages. */
+export function getUnackedDeliveredFiles(db: Database, address: string, deliveredSince: number): FileRecord[] {
+  return db.prepare(`
+    SELECT ${FILE_COLUMNS} FROM files
+    WHERE to_agent = ? AND delivered_at >= ? AND acked_at IS NULL AND (expires_at IS NULL OR expires_at >= ?)
+    ORDER BY delivered_at ASC
+  `).all(address, deliveredSince, Date.now()) as FileRecord[];
+}
+
+/** R-800: when a message or file in `address`'s mailbox was first delivered;
+ *  null if it wasn't yet, undefined if it isn't in there. */
+export function deliveredAt(db: Database, kind: 'message' | 'file', id: string, address: string): number | null | undefined {
+  const row = db.prepare(`SELECT delivered_at FROM ${kind}s WHERE id = ? AND to_agent = ?`).get(id, address) as { delivered_at: number | null } | null;
+  return row?.delivered_at;
+}
+
+/**
+ * R-800: `agent` confirms a message or file that was delivered to one of its
+ * mailboxes, its aliases' included. False if there is no such thing there,
+ * whatever the reason. The first confirmation counts; a repeat changes nothing.
+ * What an agent of the same name got before this one was registered isn't there.
+ */
+export function confirmDelivered(db: Database, kind: 'message' | 'file', id: string, agent: string): boolean {
+  const row = db.prepare(`
+    SELECT to_agent, sent_at FROM ${kind}s WHERE id = ? AND delivered_at IS NOT NULL
+  `).get(id) as { to_agent: string | null; sent_at: number } | null;
+  if (row === null || row.to_agent === null || !ownsAddress(agent, row.to_agent)) return false;
+  if (row.sent_at < (getAgentById(db, agent)?.registered_at ?? Infinity)) return false;
+  db.prepare(`UPDATE ${kind}s SET acked_at = ? WHERE id = ? AND acked_at IS NULL`).run(Date.now(), id);
+  return true;
 }
 
 /**

@@ -10,6 +10,7 @@ authentication, body-reading and formatting helpers they all reach for.
 import { Database } from 'bun:sqlite';
 import * as http from 'http';
 import { WebSocket } from 'ws';
+import type { AgentLink, Resume } from './agent-stream.ts';
 import type { AgentAuthResult } from './token-auth.ts';
 import type { OidcAdminResult } from './oidc.ts';
 import {
@@ -304,7 +305,7 @@ export interface AdminCtx {
   db: Database;
   url: URL;
   params: Record<string, string>;
-  agentIndex: Map<string, WebSocket>;
+  agentIndex: Map<string, AgentLink>;
   observerIndex: Map<string, WebSocket>;
   /** F1a: alias -> peer socket. Present so revocation and re-registration can
    *  close a live peer connection immediately. */
@@ -322,6 +323,10 @@ export interface AdminCtx {
   /** R-768: whether the token this request came with still stands for the same
    *  agent, asked again once a body is in. Set on the /v1 routes (ws-server.ts). */
   tokenStillValid?: () => boolean;
+  /** R-800: turn this request's answer into the agent's stream, on its mailbox
+   *  `suffix` or the main one; false if another listener has it. Set on the
+   *  /v1 routes (ws-server.ts). */
+  openStream?: (suffix: string | null, resume: Resume | null) => boolean;
   /** R-723: the configured issuers, the primary first; empty when OIDC is off. */
   oidcIssuers: readonly string[];
   /** R-65 M6: every listener the bus runs, for GET /connections. Absent on a

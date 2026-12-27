@@ -519,7 +519,7 @@ describe('R-766: the document', () => {
     const inDoc = Object.entries(doc.paths as Frame).flatMap(([p, ms]) => Object.keys(ms).map(m => `${m.toUpperCase()} ${p}`)).sort();
     const served = agentDoorRoutes({ ttlMs: 1, maxFileBytes: 1 }).map(r => `${r.method} ${(r.match as unknown as { pattern: string }).pattern}`).filter(r => !r.endsWith('/openapi.json')).sort();
     expect(inDoc).toEqual(served);
-    expect(OPERATIONS.map(o => o.id)).toEqual(['send', 'post', 'history', 'who', 'subscriptions', 'subscribe', 'unsubscribe', 'remind', 'reminders', 'reminder-cancel', 'file-send', 'file-get']);
+    expect(OPERATIONS.map(o => o.id)).toEqual(['send', 'post', 'history', 'who', 'subscriptions', 'subscribe', 'unsubscribe', 'remind', 'reminders', 'reminder-cancel', 'file-send', 'file-get', 'listen', 'confirm', 'status', 'responded']);
   });
 
   it('a message is logged once as a request, never as an admin mutation, and never with its text or its key', async () => {

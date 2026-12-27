@@ -6,6 +6,7 @@
  * behaviour change and no comment dropped — the reasoning that sat at each
  * site moved with it.
  */
+import { AgentStream } from './agent-stream.ts';
 import {
   getAgentById, grantObserver, listObservers, revokeObserver,
 } from './db.ts';
@@ -37,8 +38,9 @@ export async function handleObserverPost(ctx: AdminCtx): Promise<void> {
   }
   const cross_border = body.cross_border === true;
   const row = grantObserver(db, agent_id, granted_by, cross_border);
-  // Live-activate for a currently-connected socket (no reconnect needed).
-  try { const ws = agentIndex.get(agent_id); if (ws !== undefined) observerIndex.set(agent_id, ws); } catch (_) { /* never 500 on live-index update */ }
+  // Live-activate for a currently-connected socket (no reconnect needed). An
+  // agent that receives by a stream (R-800) gets no tap frames.
+  try { const ws = agentIndex.get(agent_id); if (ws !== undefined && !(ws instanceof AgentStream)) observerIndex.set(agent_id, ws); } catch (_) { /* never 500 on live-index update */ }
   res.writeHead(201, {'Content-Type':'application/json'}); res.end(JSON.stringify(row));
 }
 

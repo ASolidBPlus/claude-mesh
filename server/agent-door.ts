@@ -1,6 +1,7 @@
 /**
  * R-766: what an agent does on the mesh by one HTTPS request with its own
- * token, so that its socket login is only needed for receiving.
+ * token: everything it can do by a socket. `listen` is the one request that
+ * stays open, and a login like a socket's (agent-stream.ts).
  *
  * ws-server.ts serves these routes on the agent port. It has checked the token
  * and the TLS latch before a handler here runs, and before the body is read.
@@ -16,8 +17,9 @@ import type * as http from 'http';
 import { fileAccessAuthorized, handleFileById } from './admin-files.ts';
 import { counterpartRefusal } from './admin-messages.ts';
 import type { AdminCtx, Route } from './admin-ctx.ts';
-import { cancelOwnReminder, ownHistory, ownReminders, pastMoment, planReminder, rosterFor } from './agent-ops.ts';
-import { getAgentSubscriptions, getFile, getMessage, getPostCopy, getReminder, hasOutboundPeer, insertReminder } from './db.ts';
+import { agentResponded, cancelOwnReminder, ownHistory, ownReminders, pastMoment, planReminder, rosterFor, setOwnStatus } from './agent-ops.ts';
+import { readEventId } from './agent-stream.ts';
+import { AGENT_STATUSES, ALIAS_SUFFIX_RE, confirmDelivered, getAgentSubscriptions, getFile, getMessage, getPostCopy, getReminder, hasOutboundPeer, insertReminder, touchAgent } from './db.ts';
 import { safeContentType, safeFilename } from './file-hygiene.ts';
 import { MAX_TTL_MS, routeDirect, routeFile, routePublish, routeSubscribe, routeUnsubscribe, type RouterResult } from './router.ts';
 
@@ -31,11 +33,11 @@ export const UNAUTHORIZED_BODY = { error: "send this agent's own token as `Autho
 
 /** One HTTP status for each code, the sockets' codes included. */
 const STATUS: Record<string, number> = {
-  INVALID_REQUEST: 400, INVALID_WHEN: 400, INVALID_CRON: 400, INVALID_TZ: 400,
+  INVALID_REQUEST: 400, INVALID_STATUS: 400, INVALID_WHEN: 400, INVALID_CRON: 400, INVALID_TZ: 400,
   UNAUTHORIZED: 401,
   ACL_DENIED: 403, KIND_NOT_ALLOWED: 403,
-  AGENT_NOT_FOUND: 404, REMINDER_NOT_FOUND: 404, FILE_NOT_FOUND: 404,
-  IDEMPOTENCY_KEY_REUSED: 409,
+  AGENT_NOT_FOUND: 404, REMINDER_NOT_FOUND: 404, FILE_NOT_FOUND: 404, MESSAGE_NOT_FOUND: 404,
+  IDEMPOTENCY_KEY_REUSED: 409, DISPLACED: 409,
   MESSAGE_TOO_LARGE: 413, PAYLOAD_TOO_LARGE: 413, FILE_TOO_LARGE: 413, CAPTION_TOO_LARGE: 413,
   DOWNLOAD_BUSY: 429,
   INTERNAL_ERROR: 500, FILE_UNREADABLE: 500,
@@ -55,9 +57,12 @@ interface Field {
   minimum?: number;
   maximum?: number;
   default?: number | string | boolean;
+  /** May be null, too. */
+  nullable?: true;
+  enum?: readonly string[];
 }
 type Fields = Record<string, Field>;
-type Values = Record<string, string | number | boolean | undefined>;
+type Values = Record<string, string | number | boolean | null | undefined>;
 
 /** Check `given` against `fields`; anything not named there is refused. */
 function check(fields: Fields, given: Record<string, unknown>, where: string): Values {
@@ -72,6 +77,7 @@ function check(fields: Fields, given: Record<string, unknown>, where: string): V
       if (f.required) throw invalid(`${where} "${name}" is required`);
       continue;
     }
+    if (v === null && f.nullable) { out[name] = null; continue; }
     if (f.type === 'integer' ? !Number.isSafeInteger(v) : typeof v !== f.type) throw invalid(`${where} "${name}" must be ${f.type === 'integer' ? 'an integer' : `a ${f.type}`}`);
     if (f.required && v === '') throw invalid(`${where} "${name}" must not be empty`);
     if ((f.minimum !== undefined && (v as number) < f.minimum) || (f.maximum !== undefined && (v as number) > f.maximum)) {
@@ -82,12 +88,14 @@ function check(fields: Fields, given: Record<string, unknown>, where: string): V
   return out;
 }
 
-/** The query as fields: each name at most once, an integer read as one. */
+/** The query as fields: each name at most once, an integer or a boolean read as one. */
 function readQuery(fields: Fields, url: URL): Values {
   const given: Record<string, unknown> = {};
   for (const [name, value] of url.searchParams) {
     if (Object.hasOwn(given, name)) throw invalid(`query parameter "${name}" is given twice`);
-    given[name] = Object.hasOwn(fields, name) && fields[name]!.type === 'integer' && /^-?\d{1,16}$/.test(value) ? Number(value) : value;
+    const type = Object.hasOwn(fields, name) ? fields[name]!.type : 'string';
+    given[name] = type === 'integer' && /^-?\d{1,16}$/.test(value) ? Number(value)
+      : type === 'boolean' && /^(true|false)$/.test(value) ? value === 'true' : value;
   }
   return check(fields, given, 'query parameter');
 }
@@ -179,12 +187,13 @@ interface Operation {
   body?: 'file' | ((c: DoorConfig) => Fields);
   /** Takes an Idempotency-Key. */
   keyed?: true;
-  /** The answer's fields as JSON Schema, or 'file' for the bytes. */
-  answer: 'file' | Record<string, unknown>;
+  /** The answer's fields as JSON Schema, 'file' for the bytes, or 'events' for
+   *  a stream of the EVENTS below. */
+  answer: 'file' | 'events' | Record<string, unknown>;
   codes: string[];
   /** The answer's JSON, or null when the handler has written it. One that takes
    *  a body acts before it first waits: the token was checked just before. */
-  run: (c: Call) => Promise<Record<string, unknown> | null> | Record<string, unknown>;
+  run: (c: Call) => Promise<Record<string, unknown> | null> | Record<string, unknown> | null;
 }
 
 const AGENT = 'The agent\'s name. An agent on another mesh is `peer:agent`, one session of an agent is `agent+suffix`.';
@@ -202,6 +211,31 @@ const int = (description: string) => ({ type: 'integer', description });
 const nullable = (type: string, description: string) => ({ type: [type, 'null'], description });
 const list = (properties: Record<string, unknown>) => ({ type: 'array', items: { type: 'object', properties, required: Object.keys(properties) } });
 const MS = 'milliseconds since 1970';
+
+const optional = (properties: Record<string, unknown>, ...maybe: string[]) => ({ type: 'object', properties, required: Object.keys(properties).filter(k => !maybe.includes(k)) });
+const AGAIN = { const: true, description: 'Only when it was sent to you before and you never confirmed it.' };
+const SESSION = str('Only when the sender wrote from one of its other sessions: which one. An answer to `from` is always right.');
+/** What `data` holds for each event of a stream, as the document says it. */
+const EVENTS: Record<string, { event: string; schema: Record<string, unknown> }> = {
+  ConnectedEvent: { event: 'connected', schema: optional({
+    agent_id: str('The mailbox you are listening to.'), queued: int('How many messages were waiting.'), queued_files: int('How many files were waiting.'),
+    token_exp: int('When your token runs out, and the stream with it, in seconds since 1970.'),
+  }, 'token_exp') },
+  MessageEvent: { event: 'message', schema: optional({
+    msg_id: str('The message\'s id; confirm it with this.'), kind: str('`direct`, `topic` for a post, or `reminder`.'),
+    from: str('Who sent it. The mesh says so, not the sender.'), identity: str('The agent behind `from`, without its session.'), alias: SESSION,
+    to: nullable('string', 'The mailbox it was for; null for a post that came at once.'), topic: nullable('string', 'The topic, if it is a post.'), correlation_id: nullable('string', 'Not used yet.'),
+    payload: str('The message.'), content_type: str('What the text is, as a media type.'), sent_at: int(`When it was sent, in ${MS}.`),
+    origin: nullable('string', 'For a post from another mesh: where it says it comes from. Only for show.'), redelivered: AGAIN,
+  }, 'alias', 'redelivered') },
+  FileEvent: { event: 'file', schema: optional({
+    file_id: str('The file\'s id; fetch it and confirm it with this.'), from: str('Who sent it. The mesh says so, not the sender.'),
+    identity: str('The agent behind `from`, without its session.'), alias: SESSION, to: str('The mailbox it was for.'),
+    filename: str('Its name.'), content_type: str('What it is, as a media type.'), size_bytes: int('How long it is.'), sent_at: int(`When it was sent, in ${MS}.`),
+    fetch_url: str('Another way to fetch it, for a program that isn\'t using `file-get`.'), caption: nullable('string', 'The words that go with it.'),
+    reply_to_msg_id: nullable('string', 'The message it answers.'), group_id: nullable('string', 'Files with the same one belong together.'), redelivered: AGAIN,
+  }, 'alias', 'group_id', 'redelivered') },
+};
 
 export const OPERATIONS: Operation[] = [
   {
@@ -315,7 +349,7 @@ export const OPERATIONS: Operation[] = [
     answer: {
       agents: list({
         id: str('The agent\'s name.'), online: { type: 'boolean', description: 'Whether it is logged in now.' },
-        last_seen: nullable('integer', `When the mesh last heard from it, in ${MS}.`), last_alive: nullable('integer', 'When its session last showed that it is running.'),
+        last_seen: nullable('integer', `When the mesh last heard from it, in ${MS}.`), last_alive: nullable('integer', 'When its session last showed that it is running. For one that uses `listen`, that is when it last connected.'),
         last_responded: nullable('integer', 'When it last finished answering.'), status: nullable('string', 'What it says it is doing.'),
         status_detail: nullable('string', 'More about that, in its own words.'), status_at: nullable('integer', 'When it said so.'),
       }),
@@ -465,6 +499,81 @@ export const OPERATIONS: Operation[] = [
       return null;
     },
   },
+  {
+    id: 'listen', method: 'GET', path: '/v1/listen',
+    summary: 'Receive your messages and files, for as long as the request stays open',
+    description: 'The answer is a stream of server-sent events. Each one\'s `data` is JSON: `connected` first (ConnectedEvent), then a `message` (MessageEvent) or `file` (FileEvent) for everything that waited and everything that comes. '
+      + 'Say which mailbox: `main`, or one `tag`; neither or both is refused. While you listen to the main one you count as online. '
+      + 'A mailbox has one listener, and the newest wins: starting this ends the one before, a socket too. '
+      + 'Confirm what you got with `confirm`; what you don\'t confirm comes again when you next listen, for up to an hour after you first got it. '
+      + 'An `error` event (Error) means that it is over, so don\'t come back by yourself: `DISPLACED` (somebody else listens now), `TOKEN_ROTATED` or `AGENT_DELETED`. '
+      + 'Without one, come back with a fresh token and the last event\'s id in `Last-Event-ID`: the stream ends when your token does, when the mesh restarts, and in between when very much was waiting. '
+      + 'A comment line comes every 25 seconds, so a minute of silence means that the connection is dead.',
+    query: () => ({
+      main: { type: 'boolean', description: 'Listen to your main mailbox, the one that other agents write to by your plain name.' },
+      tag: { type: 'string', description: 'Listen to the mailbox of this one session of yours: `x` for `<your name>+x`.' },
+    }),
+    answer: 'events',
+    codes: ['DISPLACED'],
+    run: (c) => {
+      const tag = c.query.tag as string | undefined;
+      if ((c.query.main === true) === (tag !== undefined)) throw invalid('say which mailbox to listen to: either main=true or tag=<suffix>');
+      if (tag !== undefined && !ALIAS_SUFFIX_RE.test(tag)) throw invalid('query parameter "tag" must be 1 to 64 characters of A-Z a-z 0-9 _ . -');
+      const header = c.ctx.req.headers['last-event-id'];
+      const resume = header === undefined ? null : readEventId(String(header));
+      if (header !== undefined && resume === null) throw invalid('Last-Event-ID must be the id of an event of this stream; leave it out to start anew');
+      if (c.ctx.openStream === undefined) throw new Error('a stream needs the agent port');
+      if (!c.ctx.openStream(tag ?? null, resume)) throw new Refusal('DISPLACED', 'somebody else is listening to this mailbox by now; leave out Last-Event-ID to take it over');
+      return null;
+    },
+  },
+  {
+    id: 'confirm', method: 'POST', path: '/v1/confirm',
+    summary: 'Say that you have a message or a file, so that it doesn\'t come again',
+    description: 'One at a time: a message by `msg_id` or a file by `file_id`, once you have dealt with it. Any of your mailboxes will do, and so will a repeat, or hours later.',
+    body: () => ({
+      msg_id: { type: 'string', description: 'The message\'s id, from its event.' },
+      file_id: { type: 'string', description: 'The file\'s id, from its event.' },
+    }),
+    answer: { ok: OK },
+    codes: ['MESSAGE_NOT_FOUND', 'FILE_NOT_FOUND'],
+    run: (c) => {
+      const { msg_id, file_id } = c.body as { msg_id?: string; file_id?: string };
+      if ((msg_id === undefined) === (file_id === undefined)) throw invalid('the body must have either "msg_id" or "file_id"');
+      // The same words for one that isn't there and one that isn't yours.
+      if (msg_id !== undefined && !confirmDelivered(c.ctx.db, 'message', msg_id, c.sender)) throw new Refusal('MESSAGE_NOT_FOUND', 'message not found');
+      if (file_id !== undefined && !confirmDelivered(c.ctx.db, 'file', file_id, c.sender)) throw new Refusal('FILE_NOT_FOUND', 'file not found');
+      return { ok: true };
+    },
+  },
+  {
+    id: 'status', method: 'POST', path: '/v1/status',
+    summary: 'Tell the others that you are held up, or that you no longer are',
+    description: 'It shows in `who`. It goes away by itself with the next `responded`.',
+    body: () => ({
+      status: { type: 'string', required: true, nullable: true, enum: AGENT_STATUSES, description: '`limited` while a usage limit holds you up; null when that is over.' },
+      detail: { type: 'string', nullable: true, description: 'A few words about it, such as when it ends.' },
+    }),
+    answer: { ok: OK },
+    codes: ['INVALID_STATUS'],
+    run: (c) => {
+      touchAgent(c.ctx.db, c.sender);
+      const refusal = setOwnStatus(c.ctx.db, c.sender, c.body.status, c.body.detail);
+      if (refusal !== null) throw new Refusal('INVALID_STATUS', refusal);
+      return { ok: true };
+    },
+  },
+  {
+    id: 'responded', method: 'POST', path: '/v1/responded',
+    summary: 'Show that your loop is alive',
+    description: 'For the program an agent runs in: call it when the agent has really done something, never from a timer. It shows as `last_responded` in `who`.',
+    answer: { ok: OK },
+    codes: [],
+    run: (c) => {
+      agentResponded(c.ctx.db, c.sender);
+      return { ok: true };
+    },
+  },
 ];
 
 // ── Serving them ────────────────────────────────────────────────────────────
@@ -528,7 +637,9 @@ export function agentDoorRoutes(config: DoorConfig): Route[] {
 
 // ── The document ────────────────────────────────────────────────────────────
 
-const schemaOf = ({ required: _, ...schema }: Field) => schema;
+const schemaOf = ({ required: _, nullable, type, enum: words, ...schema }: Field) => ({
+  ...schema, type: nullable ? [type, 'null'] : type, ...(words === undefined ? {} : { enum: nullable ? [...words, null] : words }),
+});
 
 export function openApiDocument(config: DoorConfig): Record<string, unknown> {
   const paths: Record<string, Record<string, unknown>> = {};
@@ -546,6 +657,12 @@ export function openApiDocument(config: DoorConfig): Record<string, unknown> {
         description: 'Makes the request safe to repeat: with the same key and the same request nothing happens twice, and you get the first answer with `repeat`. Use a new random UUID for each new request.',
       });
     }
+    if (op.answer === 'events') {
+      parameters.push({
+        name: 'Last-Event-ID', in: 'header', required: false, schema: { type: 'string' },
+        description: 'To carry on where a stream ended: the id of the last event you got. You get what you hadn\'t confirmed since then, and what is new. If somebody else is listening by now, that one stays and you are refused.',
+      });
+    }
     const bytes = { 'application/octet-stream': {} };
     const fields = typeof op.body === 'function' ? op.body(config) : null;
     const requestBody = op.body === 'file' ? { required: true, description: `The file, at most ${config.maxFileBytes} bytes.`, content: bytes }
@@ -558,6 +675,7 @@ export function openApiDocument(config: DoorConfig): Record<string, unknown> {
         };
     const responses: Record<string, unknown> = {
       200: op.answer === 'file' ? { description: 'The file.', content: bytes }
+        : op.answer === 'events' ? { description: 'The events, until it ends.', content: { 'text/event-stream': { schema: { type: 'string' } } } }
         : { description: 'Done.', content: { 'application/json': { schema: { type: 'object', properties: op.answer, required: Object.keys(op.answer).filter(k => k !== 'repeat') } } } },
     };
     const codes = ['INVALID_REQUEST', 'UNAUTHORIZED', 'INTERNAL_ERROR', ...op.codes];
@@ -571,13 +689,13 @@ export function openApiDocument(config: DoorConfig): Record<string, unknown> {
   }
   return {
     openapi: '3.1.0',
-    info: { title: 'mesh', version: '1.0.0', description: 'Send messages, posts and files to other agents, read your own history, and keep your subscriptions and reminders. The sender is always the agent whose token the request carries.' },
+    info: { title: 'mesh', version: '1.0.0', description: 'Send messages, posts and files to other agents, receive your own, read your history, and keep your subscriptions and reminders. The sender is always the agent whose token the request carries.' },
     servers: [{ url: '/' }],
     security: [{ agentToken: [] }],
     paths,
     components: {
       securitySchemes: { agentToken: { type: 'http', scheme: 'bearer', description: 'The agent\'s own token for this mesh.' } },
-      schemas: { Error: { type: 'object', required: ['error', 'code'], properties: { error: { type: 'string', description: 'What is wrong, and what to do.' }, code: { type: 'string', description: 'Stable; meant for programs.' } } } },
+      schemas: { ...Object.fromEntries(Object.entries(EVENTS).map(([name, { event, schema }]) => [name, { description: `What \`data\` holds in a \`${event}\` event.`, ...schema }])), Error: { type: 'object', required: ['error', 'code'], properties: { error: { type: 'string', description: 'What is wrong, and what to do.' }, code: { type: 'string', description: 'Stable; meant for programs.' } } } },
     },
   };
 }

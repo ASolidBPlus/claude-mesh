@@ -8,6 +8,7 @@ that decides who may read one.
  * site moved with it.
  */
 import { createReadStream, writeFileSync, openSync } from 'fs';
+import { AgentStream } from './agent-stream.ts';
 import {
   aclCheck, addressExists, getAgentById, getFile, identityOf, insertFile, markFileDelivered, ownsAddress,
 } from './db.ts';
@@ -314,7 +315,7 @@ export async function handleFilePost(ctx: AdminCtx): Promise<void> {
         reply_to_msg_id: (reply_to_msg_id as string) ?? null,
       });
       recipientWs.send(deliverFrame);
-      markFileDelivered(db, file_id);
+      markFileDelivered(db, file_id, recipientWs instanceof AgentStream);
       incReceived(to_agent, { kind: 'file', from: from_agent, to: to_agent, topic: null });
     }
 
