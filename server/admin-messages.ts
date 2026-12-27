@@ -14,7 +14,7 @@ import type { AdminCtx } from './admin-ctx.ts';
 /** R-313: a `with` value is a local agent id or a remote `alias:agent`.
  *  Grammar only: an id nobody has used is well-formed and simply has no rows,
  *  so the answer never says whether an agent exists. */
-function counterpartRefusal(id: string): string | null {
+export function counterpartRefusal(id: string): string | null {
   if (LOCAL_ID_RE.test(id)) return null;
   // R-377: an alias, fred+<suffix>.
   const plus = id.indexOf('+');

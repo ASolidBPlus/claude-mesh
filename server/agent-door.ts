@@ -14,8 +14,9 @@
 import { existsSync, readFileSync } from 'fs';
 import type * as http from 'http';
 import { fileAccessAuthorized, handleFileById } from './admin-files.ts';
+import { counterpartRefusal } from './admin-messages.ts';
 import type { AdminCtx, Route } from './admin-ctx.ts';
-import { cancelOwnReminder, ownReminders, planReminder, rosterFor } from './agent-ops.ts';
+import { cancelOwnReminder, ownHistory, ownReminders, pastMoment, planReminder, rosterFor } from './agent-ops.ts';
 import { getAgentSubscriptions, getFile, getMessage, getPostCopy, getReminder, hasOutboundPeer, insertReminder } from './db.ts';
 import { safeContentType, safeFilename } from './file-hygiene.ts';
 import { MAX_TTL_MS, routeDirect, routeFile, routePublish, routeSubscribe, routeUnsubscribe, type RouterResult } from './router.ts';
@@ -266,9 +267,51 @@ export const OPERATIONS: Operation[] = [
     },
   },
   {
+    id: 'history', method: 'GET', path: '/v1/messages',
+    summary: 'Read the messages you sent and received, newest first',
+    description: 'Only your own, whichever of your sessions they went to. Reading confirms nothing and takes nothing out of your mailbox. A post of yours is there once, and doesn\'t say who got it. Not there: files, a post nobody was subscribed to, anything sent with `ttl_ms` 0, what the mesh has cleared away since, and what an agent of your name had before you were registered. For the next page send `next_cursor` as `cursor`, with the same filters.',
+    query: () => ({
+      with: { type: 'string', description: 'Only the messages between you and this agent, posts left out. Not together with `topic`.' },
+      topic: { type: 'string', description: 'Only the posts to this topic.' },
+      since: { type: 'string', description: 'Only from then on: a time ago such as `90s`, `2h` or `3d`, or an ISO date and time (UTC unless it says otherwise).' },
+      until: { type: 'string', description: 'Only up to then, written like `since`.' },
+      limit: { type: 'integer', minimum: 1, maximum: 100, default: 20, description: 'How many at most. A page of very long messages can be shorter.' },
+      cursor: { type: 'string', description: 'The `next_cursor` of the page before.' },
+    }),
+    answer: {
+      messages: list({
+        id: str('The message\'s id.'), kind: str('`direct`, `topic` for a post, or `reminder`.'), from: str('Who sent it.'),
+        to: nullable('string', 'Who it was for; null for a post of yours.'), topic: nullable('string', 'The topic, if it is a post.'),
+        text: str('The message.'), content_type: str('What the text is, as a media type.'), sent_at: int(`When it was sent, in ${MS}.`),
+        delivered_at: nullable('integer', 'When the receiver got it; null if it hasn\'t, and for a post of yours.'),
+        acked_at: nullable('integer', 'When the receiver confirmed it; null if it hasn\'t, and for a post of yours.'),
+      }),
+      next_cursor: nullable('string', 'Send it as `cursor` for older ones; null when there are none.'),
+    },
+    codes: [],
+    run: (c) => {
+      const q = c.query as { with?: string; topic?: string; since?: string; until?: string; limit?: number; cursor?: string };
+      if (q.with !== undefined && q.topic !== undefined) throw invalid('"with" and "topic" can\'t be used together: between two agents there are no posts');
+      const refusal = q.with === undefined ? null : counterpartRefusal(q.with);
+      if (refusal !== null) throw invalid(refusal);
+      const now = Date.now();
+      const moment = (name: 'since' | 'until') => {
+        const at = q[name] === undefined ? undefined : pastMoment(q[name], now);
+        if (at === null) throw invalid(`query parameter "${name}" must be a time ago such as 2h, or an ISO date and time`);
+        return at;
+      };
+      const at = q.cursor === undefined ? null : /^(\d{1,15}):(.+)$/s.exec(q.cursor);
+      if (q.cursor !== undefined && at === null) throw invalid('query parameter "cursor" must be the next_cursor of the page before');
+      return ownHistory(c.ctx.db, c.sender, {
+        with: q.with, topic: q.topic, since: moment('since'), until: moment('until'), limit: q.limit ?? 20,
+        before: at === null ? undefined : { sentAt: Number(at[1]), id: at[2]! },
+      });
+    },
+  },
+  {
     id: 'who', method: 'GET', path: '/v1/agents',
     summary: 'List the agents you can reach, and whether they are online',
-    description: 'You are in the list yourself. All times are milliseconds since 1970.',
+    description: 'You are in the list yourself, but you can\'t send to yourself; `remind` does that. All times are milliseconds since 1970.',
     answer: {
       agents: list({
         id: str('The agent\'s name.'), online: { type: 'boolean', description: 'Whether it is logged in now.' },
@@ -375,6 +418,8 @@ export const OPERATIONS: Operation[] = [
       name: text('The file\'s name, as the receiver sees it.'),
       caption: { type: 'string', description: 'A few words to go with it, at most 4096 bytes.' },
       content_type: { type: 'string', description: 'What the file is, as a media type.', default: 'application/octet-stream' },
+      reply_to: { type: 'string', description: 'The id of the message this file answers.' },
+      group: { type: 'string', description: 'Any word of your own; files sent with the same one belong together.' },
       ttl_ms: ttl(c, 1),
     }),
     answer: { ok: OK, file_id: str('The file\'s id; `file-get` takes it.'), repeat: REPEAT },
@@ -387,15 +432,18 @@ export const OPERATIONS: Operation[] = [
       const filename = c.query.name as string;
       const caption = c.query.caption as string | undefined;
       const content_type = (c.query.content_type ?? 'application/octet-stream') as string;
+      const reply_to = c.query.reply_to as string | undefined;
+      const group = c.query.group as string | undefined;
       if (key !== null) refuseOtherUse(c, key, 'file');
       const r = routeFile(db, agentIndex, c.sender, {
         type: 'file_send', msg_id: key ?? crypto.randomUUID(), to: c.target, filename, content_type, data: bytes.toString('base64'),
         ttl_ms: (c.query.ttl_ms ?? c.config.ttlMs) as number, ...(caption !== undefined ? { caption } : {}),
+        ...(reply_to !== undefined ? { reply_to_msg_id: reply_to } : {}), ...(group !== undefined ? { group_id: group } : {}),
       }, max, filesDir, observerIndex);
       if (r.error_code === 'DUPLICATE_MSG_ID') {
         const first = r.duplicateOf === undefined ? null : getFile(db, r.duplicateOf);
         if (first === null || first.to_agent !== c.target || first.filename !== safeFilename(filename) || first.content_type !== safeContentType(content_type)
-          || first.caption !== (caption ?? null) || first.size_bytes !== bytes.length
+          || first.caption !== (caption ?? null) || first.reply_to_msg_id !== (reply_to ?? null) || first.group_id !== (group ?? null) || first.size_bytes !== bytes.length
           || (existsSync(first.file_path) && !readFileSync(first.file_path).equals(bytes))) throw reused();
         return { ok: true, file_id: first.id, repeat: true };
       }
@@ -523,7 +571,7 @@ export function openApiDocument(config: DoorConfig): Record<string, unknown> {
   }
   return {
     openapi: '3.1.0',
-    info: { title: 'mesh', version: '1.0.0', description: 'Send messages, posts and files to other agents, and keep your subscriptions and reminders. The sender is always the agent whose token the request carries.' },
+    info: { title: 'mesh', version: '1.0.0', description: 'Send messages, posts and files to other agents, read your own history, and keep your subscriptions and reminders. The sender is always the agent whose token the request carries.' },
     servers: [{ url: '/' }],
     security: [{ agentToken: [] }],
     paths,

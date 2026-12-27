@@ -478,6 +478,19 @@ describe('R-766: a repeat with the same Idempotency-Key', () => {
     expect(readdirSync(filesDir)).toHaveLength(1);
   });
 
+  it('file-send: what it answers and its group reach the receiver, and belong to the request (R-790)', async () => {
+    await bus();
+    const bob = await login('bob');
+    const go = (extra: string) => call('alice', 'POST', `/v1/agents/bob/files?name=a${extra}`, { raw: 'x', key: KEY });
+    const first = await go('&reply_to=m1&group=g1');
+    expect(await bob.next('file_deliver')).toMatchObject({ reply_to_msg_id: 'm1', group_id: 'g1' });
+    expect((await go('&reply_to=m1&group=g1')).body).toEqual({ ...first.body, repeat: true });
+    for (const other of ['', '&reply_to=m1', '&group=g1', '&reply_to=m2&group=g1', '&reply_to=m1&group=g2']) {
+      expect(await go(other)).toMatchObject(reusedAnswer);
+    }
+    expect(readdirSync(filesDir)).toHaveLength(1);
+  });
+
   it('one key for two kinds of request is a 409, whichever came first', async () => {
     await bus();
     await call('bob', 'PUT', '/v1/subscriptions/news');
@@ -506,7 +519,7 @@ describe('R-766: the document', () => {
     const inDoc = Object.entries(doc.paths as Frame).flatMap(([p, ms]) => Object.keys(ms).map(m => `${m.toUpperCase()} ${p}`)).sort();
     const served = agentDoorRoutes({ ttlMs: 1, maxFileBytes: 1 }).map(r => `${r.method} ${(r.match as unknown as { pattern: string }).pattern}`).filter(r => !r.endsWith('/openapi.json')).sort();
     expect(inDoc).toEqual(served);
-    expect(OPERATIONS.map(o => o.id)).toEqual(['send', 'post', 'who', 'subscriptions', 'subscribe', 'unsubscribe', 'remind', 'reminders', 'reminder-cancel', 'file-send', 'file-get']);
+    expect(OPERATIONS.map(o => o.id)).toEqual(['send', 'post', 'history', 'who', 'subscriptions', 'subscribe', 'unsubscribe', 'remind', 'reminders', 'reminder-cancel', 'file-send', 'file-get']);
   });
 
   it('a message is logged once as a request, never as an admin mutation, and never with its text or its key', async () => {
