@@ -269,7 +269,7 @@ export const OPERATIONS: Operation[] = [
   {
     id: 'history', method: 'GET', path: '/v1/messages',
     summary: 'Read the messages you sent and received, newest first',
-    description: 'Only your own, whichever of your sessions they went to. Reading confirms nothing and takes nothing out of your mailbox. A post of yours is there once, and doesn\'t say who got it. Not there: files, a post nobody was subscribed to, anything sent with `ttl_ms` 0, and what the mesh has cleared away since. For the next page send `next_cursor` as `cursor`, with the same filters.',
+    description: 'Only your own, whichever of your sessions they went to. Reading confirms nothing and takes nothing out of your mailbox. A post of yours is there once, and doesn\'t say who got it. Not there: files, a post nobody was subscribed to, anything sent with `ttl_ms` 0, what the mesh has cleared away since, and what an agent of your name had before you were registered. For the next page send `next_cursor` as `cursor`, with the same filters.',
     query: () => ({
       with: { type: 'string', description: 'Only the messages between you and this agent, posts left out. Not together with `topic`.' },
       topic: { type: 'string', description: 'Only the posts to this topic.' },

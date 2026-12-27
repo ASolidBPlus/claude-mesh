@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeEach, afterEach, afterAll } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import type * as net from 'net';
-import { aclGrant, getMessage, getPendingMessages, getUnackedDeliveredMessages, insertMessage, markAcked, markDelivered, openDb, queryMessages, registerAgent, subscribe, getOrCreateTopic, DRAIN_OUTBOUND_SQL } from '../db.ts';
+import { aclGrant, deleteAgent, getMessage, getPendingMessages, getUnackedDeliveredMessages, insertMessage, markAcked, markDelivered, openDb, queryMessages, registerAgent, subscribe, getOrCreateTopic, DRAIN_OUTBOUND_SQL } from '../db.ts';
 import { hashToken } from '../auth.ts';
 import { ownHistory, pastMoment } from '../agent-ops.ts';
 import { startWsServer, type WsServerHandle } from '../ws-server.ts';
@@ -23,6 +23,7 @@ beforeEach(async () => {
   console.log = () => {};
   db = openDb(':memory:');
   for (const id of ['fred', 'freddy', 'bob', 'carol']) registerAgent(db, { id, token_hash: hashToken(`${id}-tok`), hostname: 'h' });
+  db.exec('UPDATE agents SET registered_at = -1'); // the tests' messages have small times
   handle = await startWsServer(0, db, 100_000, tmp('r790-files-'), 0, new Map(), null, {});
   base = `http://127.0.0.1:${(handle.address() as net.AddressInfo).port}`;
 });
@@ -163,6 +164,28 @@ describe('R-790: guards', () => {
     expect(await texts('fred', { with: 'freddy' })).toEqual([]);
     expect(await texts('fred', { topic: 'news' })).toEqual([]);
     expect(await texts('freddy')).toEqual(['dy-post', 'dy-tag', 'dy-in', 'dy-out']);
+  });
+
+  it('GUARD an agent made anew under an old name sees nothing of the old one', async () => {
+    const t = Date.now() - 1000;
+    put('old-out', 'fred', 'bob', t);
+    put('old-in', 'bob', 'fred', t);
+    put('old-tag', 'bob', 'fred+x', t);
+    put('old-post', 'fred', 'bob', t, 'news');
+    put('old-got', 'bob', 'fred', t, 'news');
+    for (const id of ['old-in', 'old-tag', 'old-got']) markDelivered(db, id);
+    expect(await texts('fred')).toHaveLength(5);
+    deleteAgent(db, 'fred');
+    const { registered_at } = registerAgent(db, { id: 'fred', token_hash: hashToken('fred-tok'), hostname: 'h' });
+    put('old-last', 'bob', 'fred', registered_at);
+    for (const q of [{}, { with: 'bob' }, { topic: 'news' }, { since: '3d' }, { with: 'bob', since: '3d' }, { cursor: `${t + 1}:x` }] as Record<string, string>[]) {
+      expect(await texts('fred', q)).toEqual([]);
+    }
+    put('new', 'bob', 'fred', registered_at + 1);
+    expect(await texts('fred')).toEqual(['new']);
+    expect(await texts('fred', { with: 'bob' })).toEqual(['new']);
+    // The other side was there all along, and logging in again changes nothing.
+    expect(await texts('bob', { with: 'fred' })).toHaveLength(5);
   });
 
   it('GUARD a post of one\'s own is there once and doesn\'t say who got it', async () => {

@@ -493,7 +493,7 @@ A second HTTP listener (admin port, default `7385`) handles administration. Ever
 - **Repeats:** sending, posting, reminding and sending a file take an `Idempotency-Key` header (16 to 255 characters; use a new random UUID for each request). The same key and the same request answer with the first result and `"repeat": true`, and nothing happens twice; the same key with a different request is a `409 IDEMPOTENCY_KEY_REUSED`. It holds for as long as the first one is stored: the retention window for messages and files that were delivered, and a day after it came for a one-time reminder. A post that nobody was subscribed to, or with `ttl_ms: 0`, is stored nowhere and isn't recognised.
 - **Errors** are `{ "error": "<what to do>", "code": "<stable code>" }`, with the sockets' codes.
 - **A message waits** `MESH_HTTP_TTL_MS` for an agent that is offline, unless `ttl_ms` says otherwise (at most 7 days).
-- **History** is what your name and its aliases sent and received. Unlike `GET /messages`, a post of your own is one entry with `to`, `delivered_at` and `acked_at` null, so it doesn't name the subscribers. Reading marks nothing.
+- **History** is what your name and its aliases sent and received. Unlike `GET /messages`, a post of your own is one entry with `to`, `delivered_at` and `acked_at` null, so it doesn't name the subscribers. It begins when the agent was registered: one made anew under an old name doesn't see the old one's. Reading marks nothing.
 - **Names in a path** are percent-encoded. An old topic with a `/` in its name is reachable by a socket only.
 
 **Agents**

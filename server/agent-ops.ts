@@ -4,7 +4,7 @@
  * (agent-door.ts) both call these, so the two can't come to different answers.
  */
 import type { Database } from 'bun:sqlite';
-import { addressSet, cancelReminder, getMessage, getReminder, historyPage, identityOf, listAclPeers, listAgentReminders, listAgents, queryPairMessages, type HistoryOpts } from './db.ts';
+import { addressSet, cancelReminder, getAgentById, getMessage, getReminder, historyPage, identityOf, listAclPeers, listAgentReminders, listAgents, queryPairMessages, type HistoryOpts } from './db.ts';
 import { parseDuration } from './duration.ts';
 import { cronValidate, cronNext, tzValidate, cronNextTz, isBareIso, bareIsoToUtc } from './cron.ts';
 
@@ -76,9 +76,14 @@ const COPY_ID_RE = /^([0-9a-f-]{36})\/[0-9a-f-]{36}$/;
  * nothing. A post of its own is one entry that doesn't say who got it: not in
  * `to`, not by when, and not by its id, which whoever chose the key could try
  * names against.
+ *
+ * It begins after the agent was registered. What an agent of the same name had
+ * before it was removed is still stored, and is none of this one's business.
  */
 export function ownHistory(db: Database, agentId: string, o: HistoryOpts & { with?: string | undefined }) {
-  const ask = { ...o, limit: o.limit + 1 };
+  const born = getAgentById(db, agentId)?.registered_at ?? Infinity;
+  const since = Math.max(o.since ?? 0, born + 1);
+  const ask = { ...o, since, limit: o.limit + 1 };
   let keys: { id: string; sent_at: number }[];
   if (o.with === undefined) {
     keys = historyPage(db, agentId, ask);
@@ -86,7 +91,7 @@ export function ownHistory(db: Database, agentId: string, o: HistoryOpts & { wit
     // "Up to and including" is the cursor just after that moment.
     const end = o.until === undefined ? undefined : { sentAt: o.until + 1, id: '' };
     const before = end !== undefined && (o.before === undefined || o.before.sentAt >= end.sentAt) ? end : o.before;
-    keys = queryPairMessages(db, addressSet(agentId, false), addressSet(o.with, true), { since: o.since, before, limit: ask.limit });
+    keys = queryPairMessages(db, addressSet(agentId, false), addressSet(o.with, true), { since, before, limit: ask.limit });
   }
   const messages = [];
   let bytes = 0;
