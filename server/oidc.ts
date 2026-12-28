@@ -29,6 +29,8 @@
  * R-723: more issuers beside that one, the PRIMARY, by MESH_OIDC_EXTRA_ISSUERS.
  * Each has a verifier of its own (keys, cache, retry, stale limit), and a
  * token's unverified `iss` only picks which one checks it, `iss` included.
+ * W-2847: that list may also stand alone; its first entry is then the primary,
+ * by its entry's own rules (certificate, algorithms, `auto_create`).
  *
  * jose does the JOSE work (signature, algorithms, claims); this module decides
  * which issuer, which keys and which identity, and turns every refusal into a
@@ -74,20 +76,21 @@ export interface OidcConfig {
   adminAudience?: string | null;
 }
 
-/** R-723: an issuer beside the primary (MESH_OIDC_EXTRA_ISSUERS). */
+/** R-723: an entry of MESH_OIDC_EXTRA_ISSUERS: an issuer beside the primary, or the primary itself where the list stands alone. */
 export interface ExtraIssuer extends OidcConfig {
   algorithms: readonly OidcAlgorithm[];
   /**
-   * May a first login create an agent that isn't on the mesh yet? The primary
-   * always may (R-406); an extra issuer has to say, so none may by omission.
+   * May a first login create an agent that isn't on the mesh yet?
+   * MESH_OIDC_ISSUER always may (R-406); an entry has to say, so none may by
+   * omission.
    */
   autoCreate: boolean;
 }
 
 export interface TokenAuthConfig {
-  /** The primary issuer (MESH_OIDC_ISSUER). */
-  oidc: OidcConfig | null;
-  /** MESH_OIDC_EXTRA_ISSUERS; absent when there are none. */
+  /** The primary issuer: MESH_OIDC_ISSUER, or without it the first of MESH_OIDC_EXTRA_ISSUERS (W-2847). */
+  oidc: OidcConfig | ExtraIssuer | null;
+  /** The others of MESH_OIDC_EXTRA_ISSUERS; absent when there are none. */
   extraIssuers?: ExtraIssuer[];
   /** MESH_STATIC_TOKENS: per-agent tokens accepted (the default) or not. */
   staticTokens: boolean;
@@ -129,12 +132,27 @@ export function parseTokenAuthConfig(env: Record<string, string | undefined>): C
   const metricsStaticToken = switches.MESH_METRICS_STATIC_TOKEN!;
   const extra = parseExtraIssuers(v('MESH_OIDC_EXTRA_ISSUERS'));
   if (!extra.ok) return { ok: false, error: `MESH_OIDC_EXTRA_ISSUERS: ${extra.error}` };
-  if (extra.issuers.length > 0 && issuer === null) return { ok: false, error: 'MESH_OIDC_EXTRA_ISSUERS is set but MESH_OIDC_ISSUER is not: extra issuers are beside a primary one' };
+  // W-2847: the list alone, with no issuer of the settings' own: its first entry
+  // is the primary. A setting left over from one would say nothing: refused.
+  const listAlone = issuer === null && extra.issuers.length > 0;
+  const leftOver = ['MESH_OIDC_AUDIENCE', 'MESH_OIDC_CA_FILE', 'MESH_OIDC_JWKS_FILE', 'MESH_OIDC_ID_CLAIM', 'MESH_OIDC_ADMIN_AUDIENCE', 'MESH_OIDC_KEYS_URL'].filter((name) => v(name) !== null);
+  if (listAlone && leftOver.length > 0) return { ok: false, error: `${leftOver.join(', ')} set without MESH_OIDC_ISSUER: with MESH_OIDC_EXTRA_ISSUERS alone, each issuer's settings are in its entry` };
   if (extra.issuers.some((e) => e.issuer === issuer)) return { ok: false, error: `MESH_OIDC_EXTRA_ISSUERS: ${issuer} is already MESH_OIDC_ISSUER` };
   // An off switch with nothing in its place locks everyone out of that door.
   const noAdminTokens = adminAudience === null && extra.issuers.every((e) => e.adminAudience === null);
-  if (noAdminTokens && !adminStaticToken) return { ok: false, error: 'MESH_ADMIN_STATIC_TOKEN=off with no MESH_OIDC_ADMIN_AUDIENCE: nobody could use the admin API' };
-  if (noAdminTokens && !metricsStaticToken) return { ok: false, error: 'MESH_METRICS_STATIC_TOKEN=off with no MESH_OIDC_ADMIN_AUDIENCE: nobody could scrape /metrics' };
+  const missing = listAlone ? '"admin_audience" in MESH_OIDC_EXTRA_ISSUERS' : 'MESH_OIDC_ADMIN_AUDIENCE';
+  if (noAdminTokens && !adminStaticToken) return { ok: false, error: `MESH_ADMIN_STATIC_TOKEN=off with no ${missing}: nobody could use the admin API` };
+  if (noAdminTokens && !metricsStaticToken) return { ok: false, error: `MESH_METRICS_STATIC_TOKEN=off with no ${missing}: nobody could scrape /metrics` };
+  // W-1514 L12: with OIDC on, which static tokens still work is said, not
+  // defaulted, so a switch-on can't leave one on by omission.
+  const unset = ['MESH_STATIC_TOKENS', 'MESH_ADMIN_STATIC_TOKEN', 'MESH_METRICS_STATIC_TOKEN'].filter((name) => v(name) === null);
+  const unsaid = { ok: false as const, error: `${listAlone ? 'MESH_OIDC_EXTRA_ISSUERS' : 'MESH_OIDC_ISSUER'} is set, so ${unset.join(', ')} must each be set to "on" or "off"` };
+
+  if (listAlone) {
+    if (unset.length > 0) return unsaid;
+    const [first, ...rest] = extra.issuers;
+    return { ok: true, config: { oidc: first!, ...(rest.length === 0 ? {} : { extraIssuers: rest }), staticTokens, adminStaticToken, metricsStaticToken } };
+  }
 
   if (issuer === null && audience === null && caFile === null && jwksFile === null && idClaimRaw === null && adminAudience === null && keysUrl === null) {
     if (!staticTokens) return { ok: false, error: 'MESH_STATIC_TOKENS=off with no MESH_OIDC_ISSUER: no agent could log in' };
@@ -165,10 +183,7 @@ export function parseTokenAuthConfig(env: Record<string, string | undefined>): C
     const parsed = parseJwks(readFileSync(jwksFile, 'utf8'));
     if (parsed === null) return { ok: false, error: 'MESH_OIDC_JWKS_FILE is not a JWKS ({"keys": [...]})' };
   }
-  // W-1514 L12: with OIDC on, which static tokens still work is said, not
-  // defaulted, so a switch-on can't leave one on by omission.
-  const unset = ['MESH_STATIC_TOKENS', 'MESH_ADMIN_STATIC_TOKEN', 'MESH_METRICS_STATIC_TOKEN'].filter((name) => v(name) === null);
-  if (unset.length > 0) return { ok: false, error: `MESH_OIDC_ISSUER is set, so ${unset.join(', ')} must each be set to "on" or "off"` };
+  if (unset.length > 0) return unsaid;
   return {
     ok: true,
     config: {
@@ -189,7 +204,8 @@ const httpsUrl = (raw: unknown): string | null => {
 
 /**
  * MESH_OIDC_EXTRA_ISSUERS (R-723): inline JSON (starts with `[`) or a path to a
- * JSON file, as MESH_METRICS_CLASSES. A list of issuers beside the primary.
+ * JSON file, as MESH_METRICS_CLASSES. A list of issuers beside the primary, or
+ * the primary and those beside it (W-2847).
  * Every refusal names the entry by its 1-based position. What an entry leaves
  * out is the narrow choice: no admin API, no EdDSA, no agent created by a
  * login. How its certificate is checked has no default, so an unpinned one is
@@ -309,7 +325,7 @@ export interface OidcVerifier {
   stop(): void;
 }
 
-/** What an issuer's tokens may be signed with, and whether they may bring in new agents: fixed for the primary, an extra's own. */
+/** What an issuer's tokens may be signed with, and whether they may bring in new agents: fixed for MESH_OIDC_ISSUER, an entry's own. */
 export const issuerRules = (config: OidcConfig | ExtraIssuer): Pick<ExtraIssuer, 'algorithms' | 'autoCreate'> =>
   'autoCreate' in config ? config : { algorithms: OIDC_ALGORITHMS, autoCreate: true };
 
@@ -521,6 +537,10 @@ export function createOidcVerifier(
     if (!c.ok) return no(c.reason);
     const sub = subOf(c.payload);
     if (sub === null) return no('NO_SUB');
+    // W-2847: as in `verify`, never one swapped for somebody else's (`act`).
+    // `sub` is then that somebody, not who holds the token, and an issuer may
+    // not have asked whether they may have its scopes.
+    if (c.payload.act !== undefined) return no('ACTOR_TOKEN');
     return { ok: true, sub, scopes: scopesOf(c.payload), exp: c.payload.exp!, issuer: config.issuer };
   };
 
