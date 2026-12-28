@@ -314,6 +314,14 @@ describe('R-406 admin API on the wire', () => {
     expect(lines.some(l => l.includes('"evt":"metrics.auth"') && l.includes('"reason":"scope_missing"') && l.includes('"sub":"svc-ops"'))).toBe(true);
   });
 
+  it.each(['/agents', '/metrics'])('GUARD: a token swapped for somebody else (`act`) is no admin token at %s (W-2847)', async (path) => {
+    await up({ metricsToken: 'met' });
+    const scope = 'mesh:agents:read mesh:metrics';
+    expect(await call('GET', path, await adminTok(scope))).toBe(200);
+    for (const act of [{ sub: 'svc-front' }, null]) expect(await call('GET', path, await adminTok(scope, { act }))).toBe(401);
+    expect(lines.filter((l) => l.includes('oidc_actor_token')).length).toBe(2);
+  });
+
   it('GUARD: MESH_METRICS_STATIC_TOKEN=off refuses the metrics token and never leaves /metrics open', async () => {
     await up({ metricsStatic: false, metricsToken: 'met' });
     expect(await call('GET', '/metrics', 'met')).toBe(401);

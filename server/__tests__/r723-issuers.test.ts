@@ -106,8 +106,49 @@ describe('R-723 configuration', () => {
       expect({ raw, ok: r.ok }).toEqual({ raw, ok: false });
       expect(r.ok ? '' : r.error).toMatch(why);
     }
-    // Beside a primary only.
-    expect(parseTokenAuthConfig({ MESH_OIDC_EXTRA_ISSUERS: JSON.stringify([ok()]) })).toMatchObject({ ok: false, error: expect.stringContaining('MESH_OIDC_ISSUER is not') });
+  });
+
+  describe('W-2847: the list alone', () => {
+    const on = { MESH_STATIC_TOKENS: 'on', MESH_ADMIN_STATIC_TOKEN: 'on', MESH_METRICS_STATIC_TOKEN: 'on' };
+    const alone = (issuers: unknown[], over: Record<string, string> = on) => parseTokenAuthConfig({ MESH_OIDC_EXTRA_ISSUERS: JSON.stringify(issuers), ...over });
+    const why = (r: ReturnType<typeof parseTokenAuthConfig>) => (r.ok ? 'starts' : r.error);
+    const entry = { issuer: 'https://b.example', audience: 'mesh', idClaim: 'preferred_username', caFile: null, jwksFile: null, keysUrl: null, adminAudience: 'mesh-admin', algorithms: ['EdDSA'], autoCreate: false };
+    const raw = { issuer: 'https://b.example', audience: 'mesh', admin_audience: 'mesh-admin', public_ca: true, algorithms: ['EdDSA'] };
+
+    it('its first entry is the primary by its own rules, and the rest are beside it', () => {
+      expect(alone([raw])).toEqual({ ok: true, config: { oidc: entry, staticTokens: true, adminStaticToken: true, metricsStaticToken: true } } as never);
+      const two = alone([raw, { ...ok(), issuer: 'https://c.example' }]);
+      expect(two.ok && [two.config.oidc?.issuer, two.config.extraIssuers?.map((e) => e.issuer)]).toEqual(['https://b.example', ['https://c.example']]);
+    });
+
+    it('GUARD: every static-token switch must be said', () => {
+      expect(why(alone([raw], {}))).toBe('MESH_OIDC_EXTRA_ISSUERS is set, so MESH_STATIC_TOKENS, MESH_ADMIN_STATIC_TOKEN, MESH_METRICS_STATIC_TOKEN must each be set to "on" or "off"');
+      for (const name of Object.keys(on)) {
+        const over: Record<string, string> = { ...on };
+        delete over[name];
+        expect(why(alone([raw], over))).toContain(`so ${name} must`);
+      }
+    });
+
+    it('GUARD: a setting left over from MESH_OIDC_ISSUER refuses to start', () => {
+      for (const [name, value] of [['MESH_OIDC_AUDIENCE', 'mesh'], ['MESH_OIDC_CA_FILE', ca.caFile], ['MESH_OIDC_JWKS_FILE', '/no/such'], ['MESH_OIDC_ID_CLAIM', 'sub'], ['MESH_OIDC_ADMIN_AUDIENCE', 'mesh-admin'], ['MESH_OIDC_KEYS_URL', 'https://b.internal']] as const) {
+        expect(why(alone([raw], { ...on, [name]: value }))).toStartWith(`${name} set without MESH_OIDC_ISSUER`);
+      }
+    });
+
+    it('a switch may be off where an entry replaces it, and the refusal names what is missing', () => {
+      const off = { MESH_STATIC_TOKENS: 'off', MESH_ADMIN_STATIC_TOKEN: 'off', MESH_METRICS_STATIC_TOKEN: 'off' };
+      expect(alone([raw], off).ok).toBe(true);
+      const { admin_audience: _, ...noAdmin } = raw;
+      for (const name of ['MESH_ADMIN_STATIC_TOKEN', 'MESH_METRICS_STATIC_TOKEN']) {
+        expect(why(alone([noAdmin], { ...on, [name]: 'off' }))).toStartWith(`${name}=off with no "admin_audience" in MESH_OIDC_EXTRA_ISSUERS`);
+      }
+    });
+
+    it('an empty list alone is still no issuer', () => {
+      expect(alone([], {})).toEqual(parseTokenAuthConfig({}));
+      expect(why(alone([], { MESH_STATIC_TOKENS: 'off' }))).toContain('no agent could log in');
+    });
   });
 
   it('the admin token may be switched off if any issuer has an admin audience', () => {
@@ -295,6 +336,43 @@ describe('R-723 on the wire', () => {
     expect((await login('ann', await fromA({}, {}, 'ann'))).reply).toMatchObject(FAILED);
     // auto_create is for names the mesh doesn't have. One it has stays unbound.
     expect((await login('zed', await fromB({}, {}, 'zed'))).reply).toMatchObject(FAILED);
+  });
+
+  // W-2847: the first issuer goes from the settings, on a database that has ids of both.
+  it('GUARD: with the second issuer alone, only its logins count; the first one\'s ids stay, for the way back', async () => {
+    const on = { MESH_STATIC_TOKENS: 'on', MESH_ADMIN_STATIC_TOKEN: 'on', MESH_METRICS_STATIC_TOKEN: 'on' };
+    const listed = { MESH_OIDC_EXTRA_ISSUERS: JSON.stringify([{ issuer: b.url, audience: 'mesh-b', ca_file: ca.caFile, algorithms: ['EdDSA'] }]) };
+    const old = { ...on, ...listed, MESH_OIDC_ISSUER: a.url, MESH_OIDC_AUDIENCE: 'mesh', MESH_OIDC_CA_FILE: ca.caFile };
+    const start = async (env: Record<string, string>) => {
+      await ws?.shutdown(); await admin?.shutdown();
+      const r = parseTokenAuthConfig(env);
+      if (!r.ok) throw new Error(r.error);
+      const v = createOidcVerifiers(r.config.oidc!, r.config.extraIssuers ?? [], { log: () => {} });
+      verifiers.push(v);
+      await until(() => v.ready());
+      stampOidcIssuer(db, r.config.oidc!.issuer);
+      await up(v);
+    };
+    const byB = (who = 'fred') => fromB({}, {}, who, edB);
+    await start(old);
+    for (const [oidc_issuer, oidc_sub] of [[a.url, 'a-fred'], [b.url, 'b-fred']]) expect((await call('PATCH', '/agents/fred', 'adm', { oidc_sub, oidc_issuer })).status).toBe(200);
+
+    await start({ ...on, ...listed });
+    expect((await login('fred', await byB())).reply.type).toBe('auth_ok');
+    lines = [];
+    expect((await login('fred', await fromA())).reply).toMatchObject(FAILED);
+    expect((await login('zed', await byB('zed'))).reply).toMatchObject(FAILED);
+    // One issuer alone checks every token itself, so A's falls at the first rule it breaks.
+    expect(logged('agent.auth').map((l) => l.refused)).toEqual(['oidc_bad_alg', 'oidc_oidc_unbound']);
+    expect(getAgentById(db, 'zed')).toBeNull();
+    // A tie that names no issuer is the first one's of the list.
+    expect((await call('PATCH', '/agents/bob', 'adm', { oidc_sub: 'b-bob' })).json).toMatchObject({ oidc_sub: 'b-bob', oidc_subs: { [b.url]: 'b-bob' } });
+    expect(oidcSubsOf(db, 'fred')).toEqual({ [a.url]: 'a-fred', [b.url]: 'b-fred' });
+
+    await start(old);
+    expect((await login('fred', await fromA())).reply.type).toBe('auth_ok');
+    expect((await login('fred', await byB())).reply.type).toBe('auth_ok');
+    expect((await login('bob', await byB('bob'))).reply.type).toBe('auth_ok');
   });
 
   it('GUARD: re-auth takes only the issuer the session began with, and only its own id', async () => {
@@ -516,6 +594,10 @@ describe('R-723 a real start', () => {
     const after = openDb(path);
     expect(oidcSubsOf(after, 'fred')).toEqual({ [a.url]: 'a-fred' });
     after.close();
+    // W-2847: the list alone, its first entry the primary by its own rules.
+    const { MESH_STATIC_TOKENS, MESH_ADMIN_STATIC_TOKEN, MESH_METRICS_STATIC_TOKEN } = one(b.url);
+    const alone = await boot({ MESH_STATIC_TOKENS, MESH_ADMIN_STATIC_TOKEN, MESH_METRICS_STATIC_TOKEN, MESH_OIDC_EXTRA_ISSUERS: JSON.stringify([{ issuer: b.url, audience: 'mesh-b', public_ca: true, algorithms: ['EdDSA'] }]) }, path);
+    expect(alone.lines.find((l) => l.evt === 'mesh.listeners')).toMatchObject({ oidc: `on ${b.url}`, oidc_issuers: [{ issuer: b.url, audience: 'mesh-b', admin_audience: null, keys_url: null, algorithms: ['EdDSA'], ca: 'public', auto_create: false }] });
     const bad = await boot({ ...one(a.url), MESH_OIDC_EXTRA_ISSUERS: '[{}]' }, path);
     expect(bad.code).toBe(1);
     expect(bad.err).toContain('token auth: MESH_OIDC_EXTRA_ISSUERS: issuer 1:');
