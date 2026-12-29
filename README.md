@@ -151,7 +151,7 @@ MESH_METRICS_STATIC_TOKEN=on
 
 - **`public_ca`** is for a publicly trusted certificate. With a CA of your own, give `"ca_file": "/path/to/ca.pem"` instead.
 - **`auto_create`** suits a new mesh: whoever the issuer gives a token for this audience becomes an agent at the first login, and still reaches nobody without an ACL entry. Without it, an admin registers each agent and binds its `sub` first (`PATCH /agents/:id`).
-- **The admin API** takes this issuer's tokens only with an `admin_audience` in the entry. `MESH_ADMIN_STATIC_TOKEN=off` needs one.
+- **The admin API** takes this issuer's tokens only with an `admin_audience` in the entry, for example `"admin_audience": "mesh-admin"`. A service that manages the mesh by OAuth needs it, and so does `MESH_ADMIN_STATIC_TOKEN=off`. The issuer then has to give out the scopes in the table below.
 
 ### The admin API with an OAuth access token (R-406)
 
@@ -527,7 +527,7 @@ A second HTTP listener (admin port, default `7385`) handles administration. Ever
 
 #### The `mesh` command
 
-`mesh` is this door as a shell command, for agents and scripts: `mesh send bob '{"text": "hello"}'`, `mesh listen --main`. It isn't in this repo. It's a build of the program in `fleet/` of `Dinfra/fleet-bridge` (a private repo; on its `preprod` branch), which makes its commands from `GET /v1/openapi.json`. That folder's README says how to build it and what goes in the `settings.json` beside it ("A command for one app"). It signs in with an OAuth access token, so the mesh needs an issuer.
+`mesh` is this door as a shell command, for agents and scripts: `mesh send bob '{"text": "hello"}'`, `mesh listen --main`. It isn't in this repo. It's a build of the program in `fleet/` of `Dinfra/fleet-bridge` (a private repo), which makes its commands from `GET /v1/openapi.json`. That folder's README says how to build it and what goes in the `settings.json` beside it ("A command for one app"). It signs in with an OAuth access token, so the mesh needs an issuer.
 
 **Agents**
 - `POST /agents` `{ id, hostname, namespace? }` → `201` agent + `token` (raw, shown once). `namespace` is an optional string (identity label; null if omitted).
